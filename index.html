@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval' blob:; worker-src 'self' blob:; connect-src 'self' blob: data: https://huggingface.co https://*.huggingface.co https://*.hf.co https://raw.githubusercontent.com; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; object-src 'none'; base-uri 'self'; form-action 'none'">
+  <meta name="referrer" content="no-referrer">
+  <title>Local Friend</title>
+  <meta name="description" content="A private chat friend that runs on your phone. It listens, it is honest, and nothing leaves your device.">
+  <meta name="theme-color" content="#faf6f0" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#14161a" media="(prefers-color-scheme: dark)">
+  <meta name="color-scheme" content="light dark">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="Friend">
+  <meta name="format-detection" content="telephone=no">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icons/icon-192.png" type="image/png">
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+  <link rel="stylesheet" href="css/app.css">
+  <script type="module" src="js/app.js"></script>
+</head>
+<body>
+  <header class="top">
+    <div class="brand">
+      <img src="icons/icon-192.png" alt="" class="logo" width="32" height="32">
+      <h1 data-i18n="app.title">Local Friend</h1>
+    </div>
+    <button id="status" class="pill" type="button" data-i18n="status.starting">Starting…</button>
+  </header>
+
+  <div class="note" role="note">
+    <span>💛 <span data-i18n="note.text">Not a therapist · AI can be wrong</span></span>
+    <button type="button" id="noteHelp" class="linkbtn" data-i18n="note.help">Need help now?</button>
+  </div>
+
+  <div id="installTip" class="install-tip hidden">
+    <span data-i18n-html="install.tip"></span>
+    <button type="button" class="x" id="installTipClose" aria-label="Hide">✕</button>
+  </div>
+
+  <main>
+    <!-- CHAT -->
+    <section id="tab-chat" class="panel" aria-label="Chat">
+      <div class="chatbar">
+        <button type="button" id="newChat" class="chip" data-i18n="chat.new">New chat</button>
+        <button type="button" id="openHistory" class="chip" data-i18n="chat.history">History</button>
+      </div>
+      <div id="chat" class="chat" aria-live="polite">
+        <div class="empty" id="emptyChat">
+          <h2 data-i18n="empty.title">Hi. I'm here.</h2>
+          <p data-i18n="empty.body"></p>
+          <ol class="steps" id="onboarding">
+            <li id="ob-install" data-i18n="empty.s1"></li>
+            <li id="ob-ai" data-i18n="empty.s2"></li>
+            <li id="ob-chat" data-i18n="empty.s3"></li>
+          </ol>
+          <button type="button" id="emptyGet" class="primary hidden"></button>
+          <div id="emptyLoad" class="hidden"><progress id="emptyBar" max="1" value="0"></progress><div id="emptyText" class="hint"></div></div>
+          <p id="emptyNoGpu" class="msg bad hidden" data-i18n-html="empty.nogpu"></p>
+        </div>
+      </div>
+      <div id="chatHint" class="hint-bar hidden"></div>
+      <form id="composer" class="composer" autocomplete="off">
+        <textarea id="input" rows="1" maxlength="2000" enterkeyhint="send" data-i18n-ph="chat.placeholder" aria-label="Message"></textarea>
+        <button type="submit" id="send" class="send" data-i18n-aria="chat.send" aria-label="Send">➤</button>
+        <button type="button" id="stop" class="send stop hidden" data-i18n-aria="chat.stop" aria-label="Stop">■</button>
+      </form>
+    </section>
+
+    <!-- ABOUT ME -->
+    <section id="tab-me" class="panel hidden" aria-label="About me">
+      <h2 data-i18n="me.title"></h2>
+      <p class="hint" data-i18n="me.body"></p>
+      <form id="noteForm" class="row" autocomplete="off">
+        <input id="noteInput" type="text" maxlength="300" data-i18n-ph="me.ph" aria-label="Note">
+        <button type="submit" class="primary small" data-i18n="me.add">Add</button>
+      </form>
+      <p class="hint small-print" data-i18n="me.warn"></p>
+      <ul id="notes" class="list"></ul>
+      <button type="button" id="notesDeleteAll" class="danger-outline hidden" data-i18n="me.delall"></button>
+    </section>
+
+    <!-- GET HELP -->
+    <section id="tab-help" class="panel hidden" aria-label="Get help">
+      <h2 data-i18n="help.title"></h2>
+      <p class="hint" data-i18n="help.intro"></p>
+      <div id="helpList" class="resources"></div>
+      <h3 data-i18n="help.talk.title"></h3>
+      <p class="hint" data-i18n="help.talk"></p>
+      <p class="hint small-print" data-i18n="help.checked"></p>
+    </section>
+
+    <!-- SETTINGS -->
+    <section id="tab-settings" class="panel hidden" aria-label="Settings">
+      <h2 data-i18n="tab.settings"></h2>
+
+      <div class="card">
+        <h3 data-i18n="set.lang"></h3>
+        <select id="langSelect" aria-label="Language">
+          <option value="auto" data-i18n="set.lang.auto">Automatic</option>
+          <option value="en">English</option>
+          <option value="fr">Français</option>
+          <option value="de">Deutsch</option>
+        </select>
+      </div>
+
+      <div class="card">
+        <h3 data-i18n="set.ai"></h3>
+        <div id="gpuBox" class="hint"></div>
+        <div id="models"></div>
+        <div id="loadBox" class="hidden">
+          <progress id="loadBar" max="1" value="0"></progress>
+          <div id="loadText" class="hint"></div>
+        </div>
+        <div id="aiMsg" class="msg hidden"></div>
+        <p class="hint small-print" data-i18n="model.wifi"></p>
+      </div>
+
+      <div class="card">
+        <h3 data-i18n="set.privacy"></h3>
+        <p class="hint" data-i18n="set.privacy.body"></p>
+        <div class="stack">
+          <button type="button" id="delChats" class="danger-outline" data-i18n="set.delchats"></button>
+          <button type="button" id="delAll" class="danger" data-i18n="set.delall"></button>
+        </div>
+        <div id="delMsg" class="msg hidden"></div>
+      </div>
+
+      <div class="card">
+        <h3 data-i18n="set.about"></h3>
+        <button type="button" id="showDisclaimer" class="chip wide" data-i18n="set.disclaimer"></button>
+        <p class="hint small-print" id="versionLine"></p>
+      </div>
+    </section>
+  </main>
+
+  <nav class="tabbar" aria-label="Main">
+    <button class="tab active" data-tab="chat"><span>💬</span><b data-i18n="tab.chat">Chat</b></button>
+    <button class="tab" data-tab="me"><span>📝</span><b data-i18n="tab.me">About me</b></button>
+    <button class="tab" data-tab="help"><span>🆘</span><b data-i18n="tab.help">Get help</b></button>
+    <button class="tab" data-tab="settings"><span>⚙️</span><b data-i18n="tab.settings">Settings</b></button>
+  </nav>
+
+  <!-- History sheet -->
+  <div id="sheet" class="sheet hidden" role="dialog" aria-modal="true" aria-label="History">
+    <div class="sheet-body">
+      <div class="sheet-head"><h3 data-i18n="hist.title">Your chats</h3><button type="button" id="sheetClose" class="x" data-i18n-aria="close" aria-label="Close">✕</button></div>
+      <ul id="historyList" class="list"></ul>
+    </div>
+  </div>
+
+  <!-- First-run disclaimer -->
+  <div id="disclaimer" class="sheet center hidden" role="dialog" aria-modal="true" aria-labelledby="discTitle">
+    <div class="sheet-body">
+      <h2 id="discTitle" data-i18n="disc.title">Before we start</h2>
+      <ul class="disc">
+        <li data-i18n-html="disc.1"></li>
+        <li data-i18n-html="disc.2"></li>
+        <li data-i18n-html="disc.3"></li>
+        <li data-i18n-html="disc.4"></li>
+      </ul>
+      <div class="lang-row" role="group" aria-label="Language">
+        <button type="button" class="chip" data-setlang="en">EN</button>
+        <button type="button" class="chip" data-setlang="fr">FR</button>
+        <button type="button" class="chip" data-setlang="de">DE</button>
+      </div>
+      <button type="button" id="discOk" class="primary wide" data-i18n="disc.ok">I understand</button>
+    </div>
+  </div>
+</body>
+</html>

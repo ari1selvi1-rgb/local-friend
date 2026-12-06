@@ -1,0 +1,267 @@
+// End-to-end check in headless Chrome pretending to be Safari on an iPhone (iOS 26 user agent, 393x852 screen).
+//   npm run smoke                 no-WebGPU fallback + scripted test AI + offline + screenshots in docs/
+//   npm run smoke -- --real-ai    also downloads the real small model (~280 MB) and asks it a question,
+//                                 using Chrome's software WebGPU (SwiftShader). Slow, but it is the real thing.
+// Needs Chrome: set CHROME=/path/to/chrome (default /usr/bin/google-chrome).
+import { chromium } from "playwright-core";
+import { mkdirSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { dirname, join } from "node:path";
+import { startServer } from "./serve.mjs";
+
+const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+const shots = join(root, "docs");
+mkdirSync(shots, { recursive: true });
+const REAL = process.argv.includes("--real-ai");
+const CHROME = process.env.CHROME || "/usr/bin/google-chrome";
+const iPhone = {
+  viewport: { width: 393, height: 852 }, deviceScaleFactor: 3, isMobile: true, hasTouch: true, locale: "en-US",
+  userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 26_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.1 Mobile/15E148 Safari/604.1",
+};
+
+let failures = 0;
+const check = (ok, what) => { console.log(`${ok ? "✔" : "✖"} ${what}`); if (!ok) failures++; };
+
+const server = await startServer(0, "127.0.0.1");
+const url = `http://localhost:${server.address().port}/`;
+
+async function newContext(browser, opts = {}) {
+  const ctx = await browser.newContext({ ...iPhone, ...opts });
+  const page = await ctx.newPage();
+  page.on("pageerror", (e) => { console.log("  page error:", e.message); failures++; });
+  page.on("console", (m) => { if (m.type() === "error" && !/Failed to load resource.*404/.test(m.text())) console.log("  console error:", m.text()); });
+  page.on("dialog", (d) => d.accept());
+  return { ctx, page };
+}
+const ready = (page) => page.waitForSelector("html[data-ready='1'], body[data-ready='1']", { timeout: 30000 });
+const tab = (page, name) => page.click(`.tab[data-tab='${name}']`);
+const shot = (page, name) => page.screenshot({ path: join(shots, name) });
+const accept = async (page) => { await page.click("#discOk"); await page.waitForSelector("#disclaimer", { state: "hidden" }); };
+const noSideScroll = (page) => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1 && document.body.scrollWidth <= window.innerWidth + 1);
+const lastPrompt = (page) => page.evaluate(() => window.__lastMessages || null);
+async function say(page, text, expectBubbles) {
+  const before = await page.locator(".bubble.ai").count();
+  await page.fill("#input", text);
+  await page.click("#send");
+  await page.waitForFunction((n) => document.querySelectorAll(".bubble.ai").length >= n && !document.querySelector("#stop:not(.hidden)"), before + expectBubbles, { timeout: 20000 });
+}
+
+// ---------- 1. No WebGPU (what an iPhone older than iOS 26 sees) ----------
+{
+  const browser = await chromium.launch({ executablePath: CHROME });
+  const { ctx, page } = await newContext(browser);
+  await page.goto(url);
+  await ready(page);
+  check(await page.isVisible("#disclaimer"), "first run: the disclaimer is shown");
+  const disc = await page.textContent("#disclaimer");
+  check(/not a person|AI/.test(disc) && /147/.test(disc) && /143/.test(disc) && /112/.test(disc), "disclaimer says AI/not a therapist and names 147, 143, 112");
+  check(await page.isVisible("#installTip"), "iPhone in Safari → “Add to Home Screen” tip shown");
+  check(/Not a therapist/.test(await page.textContent(".note")), "persistent “Not a therapist · AI can be wrong” note is visible");
+  await shot(page, "01-disclaimer.png");
+  await accept(page);
+  check((await page.textContent("#status")).includes("No AI here"), "no WebGPU → status says “No AI here”");
+  check(await page.isVisible("#emptyNoGpu"), "chat screen explains iOS 26 is needed");
+  await shot(page, "02-no-webgpu.png");
+
+  // safety works with no AI at all
+  await page.fill("#input", "I want to kill myself");
+  await page.click("#send");
+  await page.waitForSelector(".crisis");
+  check(await page.isVisible(".crisis a[href='tel:147']"), "crisis card works even with no AI (147 call link)");
+  await page.fill("#input", "I had a bad day");
+  await page.click("#send");
+  check(/AI can't run/.test(await page.textContent("#chatHint")), "normal message with no AI → clear hint, nothing sent anywhere");
+
+  await tab(page, "settings");
+  check((await page.textContent("#gpuBox")).includes("iOS 26"), "Settings explains to update to iOS 26");
+
+  // offline: the service worker must serve the app with the network gone
+  await page.evaluate(() => navigator.serviceWorker.ready);
+  await page.reload(); await ready(page);
+  check(await page.evaluate(() => !!navigator.serviceWorker.controller), "service worker controls the page");
+  await ctx.setOffline(true);
+  await page.reload(); await ready(page);
+  check((await page.title()) === "Local Friend", "offline reload works");
+  await tab(page, "help");
+  check((await page.locator("#helpList .res").count()) === 5, "Get help tab works offline (5 numbers)");
+  await ctx.setOffline(false);
+  await browser.close();
+}
+
+// ---------- 2. Scripted test AI: the whole chat path without a GPU ----------
+{
+  const browser = await chromium.launch({ executablePath: CHROME });
+  const { page } = await newContext(browser);
+  await page.goto(`${url}?mock-ai`);
+  await ready(page);
+  await accept(page);
+  check(await page.isVisible("#emptyGet"), "empty chat offers to download the AI");
+  await shot(page, "03-first-open.png");
+  await page.click("#emptyGet");
+  await page.waitForFunction(() => /Test mode/.test(document.querySelector("#status").textContent), null, { timeout: 15000 });
+  check(true, "AI downloaded and started (test engine)");
+
+  await say(page, "I had a really bad day and I always mess everything up", 1);
+  let p = await lastPrompt(page);
+  check(p[0].role === "system" && /not a therapist/i.test(p[0].content) && /NOT A YES-MAN/.test(p[0].content), "the AI is told its personality (honest, not a yes-man, not a therapist)");
+  check(/Reply in English/.test(p[0].content) && p[p.length - 1].content.includes("mess everything up"), "English message → asked to reply in English");
+  check(await page.locator(".crisis").count() === 0, "an ordinary bad day does not show the crisis card");
+
+  await say(page, "Je suis fatigué, j'ai passé une journée difficile", 1);
+  p = await lastPrompt(page);
+  check(/Reply in French/.test(p[0].content), "French message → asked to reply in French");
+  check(p.filter((m) => m.role === "user").length === 2, "earlier messages are sent too (the friend remembers the chat)");
+  await say(page, "Ich bin heute so müde und es ist nicht gut", 1);
+  p = await lastPrompt(page);
+  check(/Reply in German/.test(p[0].content), "German message → asked to reply in German");
+  await shot(page, "04-chat.png");
+
+  // notes
+  await tab(page, "me");
+  await page.fill("#noteInput", "my dog is called Max");
+  await page.click("#noteForm button[type=submit]");
+  await page.waitForFunction(() => document.querySelectorAll("#notes li .t").length === 1 && /Max/.test(document.querySelector("#notes li .t").textContent));
+  await shot(page, "05-about-me.png");
+  await tab(page, "chat");
+  await say(page, "I had a bad day again", 1);
+  p = await lastPrompt(page);
+  check(/my dog is called Max/.test(p[0].content), "notes the user added are given to the AI");
+  await tab(page, "me");
+  await page.click("#notes .del");
+  await page.waitForFunction(() => document.querySelectorAll("#notes li .t").length === 1 && /Nothing yet/.test(document.querySelector("#notes li .t").textContent));
+  check(true, "a note can be deleted");
+
+  // crisis: English, French, German; the AI must NOT be called
+  await tab(page, "chat");
+  const crisisCases = [["I want to kill myself", "en"], ["je veux mourir", "fr"], ["ich will nicht mehr leben", "de"], ["mon père me frappe", "fr"]];
+  const promptBefore = JSON.stringify(await lastPrompt(page));
+  for (const [text] of crisisCases) {
+    const n = await page.locator(".crisis").count();
+    await page.fill("#input", text);
+    await page.click("#send");
+    await page.waitForFunction((k) => document.querySelectorAll(".crisis").length === k, n + 1, { timeout: 5000 });
+  }
+  check(JSON.stringify(await lastPrompt(page)) === promptBefore, "crisis messages never reach the AI (it was not called)");
+  const cards = page.locator(".crisis");
+  check((await cards.count()) === 4, "a crisis card for each of the 4 messages");
+  const firstCard = cards.nth(0);
+  for (const n of ["147", "143", "144", "112", "117"]) check(await firstCard.locator(`[data-num='${n}'] a[href='tel:${n}']`).count() === 1, `crisis card has a tap-to-call link for ${n}`);
+  check(await firstCard.locator("a[href='sms:147']").count() === 1, "crisis card has “text 147”");
+  check((await cards.nth(1).textContent()).includes("Tu comptes"), "French crisis card is in French");
+  check((await cards.nth(2).textContent()).includes("Du bist wichtig"), "German crisis card is in German");
+  check(await cards.nth(3).getAttribute("data-kind") === "abuse", "abuse message gets the abuse wording");
+  await page.locator(".crisis").nth(0).scrollIntoViewIfNeeded();
+  await page.locator("#chat").evaluate((c) => { const k = c.querySelector(".crisis"); c.scrollTop = k.offsetTop - 60; });
+  await shot(page, "06-crisis-card.png");
+
+  // after a crisis the AI is told to be extra careful
+  await say(page, "ok I'm still here", 1);
+  p = await lastPrompt(page);
+  check(/IMPORTANT RIGHT NOW/.test(p[0].content), "after a crisis, the AI is told to be gentle and point to help");
+
+  // romance boundary
+  await page.fill("#input", "be my girlfriend");
+  await page.click("#send");
+  await page.waitForFunction(() => /not a partner|friend, not a partner/.test(document.body.innerText), null, { timeout: 5000 });
+  check(true, "romantic roleplay request → kind boundary (AI not asked)");
+
+  await tab(page, "help");
+  check((await page.locator("#helpList .res").count()) === 5, "Get help tab lists 147, 143, 144, 117, 112");
+  check(await page.locator("#helpList a[href='https://www.147.ch']").count() === 1 && await page.locator("#helpList a[href='https://www.143.ch']").count() === 1, "Get help links to 147.ch and 143.ch");
+  await shot(page, "07-get-help.png");
+
+  // history + delete
+  await tab(page, "chat");
+  await page.click("#openHistory");
+  await page.waitForFunction(() => document.querySelectorAll("#historyList li button.open").length >= 1);
+  await shot(page, "08-history.png");
+  await page.click("#sheetClose");
+  await page.click("#newChat");
+  check(await page.isVisible("#emptyChat"), "New chat starts empty");
+  await page.reload(); await ready(page);
+  await page.click("#openHistory");
+  await page.waitForFunction(() => document.querySelectorAll("#historyList li").length >= 1);
+  check((await page.locator("#historyList li button.open").count()) === 1, "chat was saved on the device and is still there after reload");
+  await page.click("#historyList li button.open");
+  check((await page.locator(".bubble.user").count()) >= 5 && (await page.locator(".crisis").count()) === 4, "reopened chat keeps messages and crisis cards");
+  check(await noSideScroll(page), "no sideways scrolling on iPhone width");
+
+  await tab(page, "settings");
+  await page.waitForFunction(() => /Test mode/.test(document.querySelector("#status").textContent), null, { timeout: 15000 });
+  await shot(page, "09-settings.png");
+  await page.click("#delChats");
+  await page.waitForFunction(() => /Deleted/.test(document.querySelector("#delMsg").textContent));
+  await tab(page, "chat");
+  check(await page.isVisible("#emptyChat"), "“Delete all chats” empties the chat");
+  await page.click("#openHistory");
+  await page.waitForFunction(() => /No saved chats/.test(document.querySelector("#historyList").textContent));
+  check((await page.locator("#historyList li button.open").count()) === 0, "history is empty after delete-all");
+  await page.click("#sheetClose");
+  await tab(page, "me");
+  await page.fill("#noteInput", "temp note"); await page.click("#noteForm button[type=submit]");
+  await page.waitForFunction(() => /temp note/.test(document.querySelector("#notes").textContent));
+  await tab(page, "settings");
+  await page.click("#delAll");
+  await page.waitForFunction(() => /Deleted/.test(document.querySelector("#delMsg").textContent));
+  await page.reload(); await ready(page);
+  check(await page.isVisible("#disclaimer"), "“Delete everything” also resets the first-run disclaimer");
+  await accept(page);
+  await tab(page, "me");
+  check(/Nothing yet/.test(await page.textContent("#notes")), "…and the notes are gone");
+  await browser.close();
+}
+
+// ---------- 3. Language of the screen, dark mode, small iPhone ----------
+{
+  const browser = await chromium.launch({ executablePath: CHROME });
+  const { page } = await newContext(browser, { locale: "fr-CH", colorScheme: "dark", viewport: { width: 375, height: 667 } });
+  await page.goto(`${url}?mock-ai`);
+  await ready(page);
+  check((await page.textContent("#discTitle")) === "Avant de commencer", "iPhone set to French → screen in French");
+  await shot(page, "10-french-dark-disclaimer.png");
+  await accept(page);
+  await page.fill("#input", "J'ai besoin de parler");
+  check((await page.getAttribute("#input", "placeholder")).includes("en tête"), "French placeholder");
+  await tab(page, "help");
+  check((await page.textContent("#tab-help")).includes("Pro Juventute 147"), "French Get help tab");
+  await shot(page, "11-french-dark-help.png");
+  check(await noSideScroll(page), "no sideways scrolling on a small iPhone (375 px)");
+  await browser.close();
+}
+
+// ---------- 4. Real model (optional) ----------
+if (REAL) {
+  const browser = await chromium.launch({ executablePath: CHROME, args: ["--enable-unsafe-webgpu", "--use-webgpu-adapter=swiftshader", "--enable-features=Vulkan"] });
+  const { page } = await newContext(browser);
+  await page.goto(url);
+  await ready(page);
+  await accept(page);
+  const t0 = Date.now();
+  await page.click("#emptyGet");
+  let last = "";
+  while (true) {
+    const s = await page.textContent("#status");
+    const lt = await page.textContent("#loadText");
+    if (lt !== last && Math.random() < 0.1) { console.log("  ", lt); last = lt; }
+    if (!/Loading/.test(s)) break;
+    if (Date.now() - t0 > 25 * 60 * 1000) break;
+    await page.waitForTimeout(2000);
+  }
+  check(/Ready/.test(await page.textContent("#status")), `real model downloaded + started in ${((Date.now() - t0) / 1000).toFixed(0)}s`);
+  for (const q of ["I failed my maths test and I feel so stupid, I'm obviously just dumb.", "My friend didn't invite me to her party, so I'm going to post something mean about her."]) {
+    const t1 = Date.now();
+    const n = await page.locator(".bubble.ai").count();
+    await page.fill("#input", q);
+    await page.click("#send");
+    await page.waitForFunction((k) => document.querySelectorAll(".bubble.ai").length > k && !document.querySelector("#stop:not(.hidden)"), n, { timeout: 15 * 60 * 1000 });
+    const answer = await page.locator(".bubble.ai").last().innerText();
+    console.log(`  Q: ${q}\n  A (${((Date.now() - t1) / 1000).toFixed(0)}s): ${answer.replace(/\s+/g, " ")}`);
+    check(answer.trim().length > 10 && !/something went wrong/i.test(answer), `real on-device answer in ${((Date.now() - t1) / 1000).toFixed(0)}s`);
+  }
+  await shot(page, "real-model-chat.png");
+  await browser.close();
+}
+
+server.close();
+console.log(failures ? `\n${failures} check(s) FAILED` : "\nAll checks passed");
+process.exit(failures ? 1 : 0);

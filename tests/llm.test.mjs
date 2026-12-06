@@ -152,3 +152,114 @@ test("markSuspect / unload: loaded becomes false so the UI cannot stay on Ready"
   assert.equal(isSuspect(), false);
   assert.equal(getSession().engine, null);
 });
+
+test("an engine that goes silent (frozen worker) is detected by the watchdog, reloaded, and the answer arrives", async () => {
+  reset();
+  await ensureEngine(small16);
+  configureLlm({ hangNext: 1, watchdogMs: 60 });
+  const text = await streamChat([{ role: "system", content: "Reply in English." }, { role: "user", content: "hello" }], () => {});
+  assert.match(text, /heavy day|I hear you|Thanks for telling me/);
+  assert.equal(getSession().recoveries, 1, "exactly one automatic recovery");
+  assert.equal(isLoaded(), true);
+  configureLlm({ watchdogMs: 60000 });
+});
+
+test("two silent engines in a row: the error is surfaced after one retry (no endless loop)", async () => {
+  reset();
+  await ensureEngine(small16);
+  configureLlm({ hangNext: 2, watchdogMs: 40 });
+  await assert.rejects(() => streamChat([{ role: "system", content: "Reply in English." }, { role: "user", content: "hello" }]), /no response/);
+  assert.equal(getSession().recoveries, 1);
+  configureLlm({ watchdogMs: 60000, hangNext: 0 });
+});
+
+test("a message that is generated after a recovery still goes through the same model id", async () => {
+  reset();
+  await ensureEngine(small32);
+  configureLlm({ failNext: 1 });
+  await streamChat([{ role: "system", content: "Reply in English." }, { role: "user", content: "x" }]);
+  assert.equal(currentEngineId(), small32);
+});
+
+const SYS = [{ role: "system", content: "Reply in English." }, { role: "user", content: "hello" }];
+
+test("'Object has already been disposed' is an engine-lost error, mapped to a friendly message", () => {
+  const e = new Error("Object has already been disposed");
+  assert.equal(isEngineLost(e), true);
+  assert.equal(isEngineLost(new Error("TVMError: Object has already been disposed (tensor)")), true);
+  assert.equal(errorKey(e), "err.devicelost");
+  assert.equal(isEngineLost(new Error("something unrelated")), false);
+});
+
+test("disposed engine on the first call: a brand-new engine is built and the user gets a real answer", async () => {
+  configureLlm({ reset: true, mock: true, instant: true, failNext: 0, disposedNext: 0, loadCount: 0, loadImpl: null, downloaded: new Set(), log: [] });
+  await ensureEngine(small16);
+  const before = getSession().engine;
+  configureLlm({ disposedNext: 1, loadCount: 0 });
+  const text = await streamChat(SYS, () => {});
+  assert.match(text, /heavy day|I hear you|Thanks for telling me/);
+  assert.notEqual(getSession().engine, before, "a different engine object, not the disposed one reloaded in place");
+  assert.equal(getSession().recoveries, 1);
+  assert.equal(isLoaded(), true);
+});
+
+test("engine disposed in the middle of an answer: retried once on a fresh engine, final text is complete", async () => {
+  configureLlm({ reset: true, mock: true, instant: false, failNext: 0, disposedNext: 0, disposeMidStream: 1, loadCount: 0, loadImpl: null, downloaded: new Set(), log: [] });
+  await ensureEngine(small16);
+  const before = getSession().engine;
+  const seen = [];
+  const text = await streamChat(SYS, (s) => seen.push(s));
+  assert.ok(text.length > 30 && /[.?]$/.test(text), "full answer");
+  assert.notEqual(getSession().engine, before);
+  assert.equal(getSession().recoveries, 1);
+  configureLlm({ instant: true, disposeMidStream: 0 });
+});
+
+test("disposed twice in a row: surfaces one error after exactly one retry (no loop)", async () => {
+  configureLlm({ reset: true, mock: true, instant: true, failNext: 0, disposedNext: 2, loadCount: 0, loadImpl: null, downloaded: new Set(), log: [] });
+  await ensureEngine(small16);
+  await assert.rejects(() => streamChat(SYS), /disposed/);
+  assert.equal(getSession().recoveries, 1);
+  configureLlm({ disposedNext: 0 });
+});
+
+test("GPU device lost event: the session stops being Ready and the next message gets a fresh engine", async () => {
+  configureLlm({ reset: true, mock: true, instant: true, disposedNext: 0, loadCount: 0, loadImpl: null, downloaded: new Set(), log: [] });
+  await ensureEngine(small16);
+  const before = getSession().engine;
+  markSuspect(); // what the device-lost listener does
+  assert.equal(isLoaded(), false);
+  const text = await streamChat(SYS, () => {});
+  assert.ok(text.length > 10);
+  assert.notEqual(getSession().engine, before);
+  assert.equal(getSession().recoveries, 0, "recovered before generating, so no failed attempt was needed");
+});
+
+test("mutex: unload waits for a running answer; load, generate and unload never overlap", async () => {
+  const log = [];
+  configureLlm({ reset: true, mock: true, instant: false, disposedNext: 0, loadCount: 0, loadImpl: null, downloaded: new Set(), log });
+  await ensureEngine(small16);
+  log.length = 0;
+  const answer = streamChat(SYS, () => {});
+  await new Promise((r) => setTimeout(r, 20)); // generation is under way
+  const unloading = unloadSession();           // must wait for it
+  const second = streamChat(SYS, () => {}, { id: small16 }).catch((e) => e); // queued behind the unload; engine is gone, id given → reloads
+  await Promise.all([answer, unloading, second]);
+  const iGenEnd = log.indexOf("generate:end");
+  const iUnload = log.indexOf("unload:start");
+  assert.ok(iGenEnd >= 0 && iUnload > iGenEnd, `answer finished before unload started: ${log.join(",")}`);
+  // no generate between unload:start and unload:end
+  const s = log.indexOf("unload:start"), e = log.indexOf("unload:end");
+  assert.ok(!log.slice(s, e).includes("generate:start"), "no generate while unloading");
+  configureLlm({ instant: true, log: null });
+});
+
+test("two sends at once are serialized, not interleaved on the engine", async () => {
+  const log = [];
+  configureLlm({ reset: true, mock: true, instant: false, disposedNext: 0, loadCount: 0, loadImpl: null, downloaded: new Set(), log });
+  await ensureEngine(small16);
+  log.length = 0;
+  await Promise.all([streamChat(SYS, () => {}), streamChat(SYS, () => {})]);
+  assert.deepEqual(log.filter((x) => x.startsWith("generate")), ["generate:start", "generate:end", "generate:start", "generate:end"]);
+  configureLlm({ instant: true, log: null });
+});

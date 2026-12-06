@@ -18,9 +18,36 @@ const hooks = {
   mock: URL_MOCK,
   instant: false,
   failNext: 0,
+  hangNext: 0,        // test only: the next generate never answers (like a worker that iOS froze)
   loadCount: 0,
   loadImpl: null,
+  watchdogMs: 60000,  // no answer/token for this long = the engine is dead, reload it
+  maxTokens: 320,
 };
+
+function withTimeout(promise, ms, what) {
+  // The loser of the race may fail later (e.g. "Object has already been disposed" after we gave up on it): never leave that unhandled.
+  Promise.resolve(promise).catch(() => {});
+  if (!ms || ms <= 0) return promise;
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => { const e = new Error(`${what}: no response after ${Math.round(ms / 1000)}s`); e.name = "EngineTimeoutError"; reject(e); }, ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+const quietly = (promise, ms = 3000) => withTimeout(Promise.resolve(promise), ms, "engine").catch(() => {});
+
+/**
+ * One mutex for everything that touches the engine: load, generate, unload. An engine must never be unloaded
+ * (or replaced) while a generate is still running on it, and two loads must never overlap.
+ */
+let chain = Promise.resolve();
+function withLock(fn) {
+  const run = chain.then(fn);
+  chain = run.catch(() => {});
+  return run;
+}
+const note = (what) => { try { hooks.log?.push(what); } catch { /* test only */ } };
 
 export const isMock = () => hooks.mock;
 export function configureLlm(opts = {}) {
@@ -106,10 +133,12 @@ export async function deleteDownloaded(id) {
 const session = {
   engine: null,
   worker: null,
+  workerName: null,
   id: null,
   loaded: false,
   loading: null,
   suspect: false,
+  recoveries: 0,
 };
 let loadGen = 0;
 let listener = null;
@@ -118,13 +147,13 @@ export const setSessionListener = (fn) => { listener = fn; };
 function snapshot() {
   return {
     engine: session.engine, id: session.id, loaded: session.loaded,
-    loading: !!session.loading, suspect: session.suspect,
+    loading: !!session.loading || waitingForLoad > 0, suspect: session.suspect, recoveries: session.recoveries, worker: session.worker,
   };
 }
 function notify() { try { listener?.(snapshot()); } catch { /* UI shouldn't break the engine */ } }
 
 export const isLoaded = () => !!(session.loaded && session.engine && session.id && !session.suspect);
-export const isLoading = () => !!session.loading;
+export const isLoading = () => !!session.loading || waitingForLoad > 0;
 export const isSuspect = () => session.suspect;
 export const currentEngineId = () => (session.loaded ? session.id : null);
 export const getSession = () => snapshot();
@@ -134,17 +163,26 @@ export function markSuspect() {
 }
 
 export async function unloadSession() {
+  // Stop any running answer first, then wait for it to finish before tearing the engine down.
+  try { session.engine?.interruptGenerate?.(); } catch { /* ignore */ }
+  return withLock(unloadNow);
+}
+
+async function unloadNow() {
+  note("unload:start");
   loadGen += 1;
   const engine = session.engine;
   const worker = session.worker;
   session.engine = null;
   session.worker = null;
+  session.workerName = null;
   session.loaded = false;
   session.suspect = false;
   session.id = null;
   notify();
-  try { await engine?.unload?.(); } catch { /* already dead */ }
+  await quietly(engine?.unload?.());
   try { worker?.terminate?.(); } catch { /* already dead */ }
+  note("unload:end");
 }
 
 export function resetSession() {
@@ -155,6 +193,7 @@ export function resetSession() {
   session.loaded = false;
   session.loading = null;
   session.suspect = false;
+  session.recoveries = 0;
   loadGen += 1;
 }
 
@@ -167,7 +206,7 @@ export function simulateWorkerCrash() {
 
 export function isEngineLost(e) {
   const msg = `${e?.name || ""} ${e?.message || e}`;
-  return /ModelNotLoaded|WorkerEngineModelNotLoaded|not loaded before trying to complete|DeviceLost|device (was )?lost|Instance (reference|dropped)|GPUDevice.*lost|worker.*(died|terminated|killed|error)|Failed to execute 'postMessage'/i.test(msg);
+  return /already been disposed|has been disposed|Object.*disposed|disposed|EngineTimeout|ModelNotLoaded|WorkerEngineModelNotLoaded|not loaded before trying to complete|DeviceLost|device (was )?lost|Instance (reference|dropped)|GPUDevice.*lost|worker.*(died|terminated|killed|error)|Failed to execute 'postMessage'/i.test(msg);
 }
 
 /** Pill / UI state. Ready is only when the model is in memory in this session. */
@@ -202,6 +241,11 @@ function notLoadedError() {
   return e;
 }
 
+function disposedError() {
+  // The message TVM/WebLLM gives when a tensor or the whole engine is used after it was freed (e.g. after the GPU device was lost).
+  return new Error("Object has already been disposed");
+}
+
 function mockEngine(id) {
   let stop = false; let n = 0;
   const engine = {
@@ -209,23 +253,31 @@ function mockEngine(id) {
     id,
     dead: false,
     interruptGenerate() { stop = true; },
-    async unload() { engine.dead = true; },
+    async unload() { note("engine:unload"); engine.dead = true; },
     chat: {
       completions: {
         async create(req) {
           if (engine.dead) throw notLoadedError();
+          if (hooks.hangNext > 0) { hooks.hangNext -= 1; return new Promise(() => {}); }
           if (hooks.failNext > 0) { hooks.failNext -= 1; throw notLoadedError(); }
+          if (hooks.disposedNext > 0) { hooks.disposedNext -= 1; throw disposedError(); }
+          note("generate:start");
           stop = false;
           if (typeof window !== "undefined") window.__lastMessages = req.messages;
           const sys = req.messages[0].content;
           const lang = /Reply in French/.test(sys) ? "fr" : /Reply in German/.test(sys) ? "de" : "en";
           const text = SCRIPT[lang][n++ % SCRIPT[lang].length];
+          let pieces = 0;
           return (async function* () {
-            for (const piece of text.match(/.{1,10}/gs)) {
-              if (stop) return;
-              if (!hooks.instant) await new Promise((r) => setTimeout(r, 15));
-              yield { choices: [{ delta: { content: piece } }] };
-            }
+            try {
+              for (const piece of text.match(/.{1,10}/gs)) {
+                if (stop) return;
+                if (!hooks.instant) await new Promise((r) => setTimeout(r, 15));
+                if (hooks.disposeMidStream > 0 && pieces === 2) { hooks.disposeMidStream -= 1; throw disposedError(); }
+                pieces += 1;
+                yield { choices: [{ delta: { content: piece } }] };
+              }
+            } finally { note("generate:end"); }
           })();
         },
       },
@@ -246,6 +298,24 @@ async function mockLoad(id, onProgress) {
   return { engine: mockEngine(id), id, worker: null };
 }
 
+// The worker tells us (over a BroadcastChannel) when the GPU device was lost. WebLLM then frees the model on its own,
+// so from that moment the engine is gone even though our object is still around: never reuse it.
+let gpuChannel = null;
+function onGpuLost(info = {}) {
+  if (info.reason === "destroyed") return; // we tore it down ourselves
+  if (info.worker && session.workerName && info.worker !== session.workerName) return; // an old, already replaced worker
+  session.suspect = true;
+  session.loaded = false;
+  note("device-lost");
+  notify();
+}
+function listenForGpuLoss() {
+  if (gpuChannel || typeof BroadcastChannel === "undefined") return;
+  gpuChannel = new BroadcastChannel("friend-gpu");
+  gpuChannel.onmessage = (e) => { if (e.data?.type === "device-lost") onGpuLost(e.data); };
+}
+let workerCount = 0;
+
 function watchWorker(worker) {
   if (!worker) return;
   const lost = () => { session.suspect = true; session.loaded = false; notify(); };
@@ -257,11 +327,13 @@ async function realLoad(id, onProgress) {
   hooks.loadCount = (hooks.loadCount || 0) + 1;
   const w = await lib();
   try { await navigator.storage?.persist?.(); } catch { /* best effort */ }
-  const worker = new Worker(new URL("./llm-worker.js", import.meta.url), { type: "module" });
+  listenForGpuLoss();
+  const workerName = `friend-${Date.now()}-${++workerCount}`;
+  const worker = new Worker(new URL("./llm-worker.js", import.meta.url), { type: "module", name: workerName });
   try {
     const engine = await w.CreateWebWorkerMLCEngine(worker, id, { initProgressCallback: (r) => onProgress?.(r) });
     watchWorker(worker);
-    return { engine, id, worker };
+    return { engine, id, worker, workerName };
   } catch (e) {
     try { worker.terminate(); } catch { /* ignore */ }
     throw e;
@@ -297,13 +369,16 @@ export async function loadEngine(id, onProgress) {
  * Make sure this model is loaded in memory in this session.
  * Joins an in-flight load of the same id. forceReload tears down a stale/dead engine first.
  */
-export async function ensureEngine(id, { onProgress, forceReload = false } = {}) {
+let waitingForLoad = 0;
+export function ensureEngine(id, opts = {}) {
+  waitingForLoad += 1; // the UI shows "Loading AI…" from the moment of the request, even if it is queued behind an answer
+  notify();
+  return withLock(() => ensureEngineNow(id, opts)).finally(() => { waitingForLoad -= 1; notify(); });
+}
+
+async function ensureEngineNow(id, { onProgress, forceReload = false } = {}) {
   if (!id) throw new Error("No model id");
   if (!forceReload && isLoaded() && session.id === id) return session.engine;
-  if (session.loading) {
-    try { await session.loading; } catch { /* we'll start a new load if still needed */ }
-    if (!forceReload && isLoaded() && session.id === id) return session.engine;
-  }
   const work = doLoad(id, onProgress, forceReload);
   session.loading = work;
   notify();
@@ -324,10 +399,11 @@ async function doLoad(wantedId, onProgress, forceReload) {
     const prevWorker = session.worker;
     session.engine = null;
     session.worker = null;
+    session.workerName = null;
     session.loaded = false;
     session.suspect = false;
     notify();
-    try { await prev.unload?.(); } catch { /* ignore */ }
+    await quietly(prev.unload?.()); // a dead worker never answers: do not wait for it
     try { prevWorker?.terminate?.(); } catch { /* ignore */ }
   }
   session.loaded = false;
@@ -335,12 +411,13 @@ async function doLoad(wantedId, onProgress, forceReload) {
   notify();
   const result = await loadEngineResolved(wantedId, onProgress);
   if (gen !== loadGen) {
-    try { await result.engine.unload?.(); } catch { /* ignore */ }
+    await quietly(result.engine.unload?.());
     try { result.worker?.terminate?.(); } catch { /* ignore */ }
     throw new Error("cancelled");
   }
   session.engine = result.engine;
   session.worker = result.worker || null;
+  session.workerName = result.workerName || null;
   session.id = result.id;
   session.loaded = true;
   session.suspect = false;
@@ -349,11 +426,15 @@ async function doLoad(wantedId, onProgress, forceReload) {
 }
 
 async function generate(engine, messages, onToken) {
-  const stream = await engine.chat.completions.create({
-    messages, stream: true, temperature: 0.7, top_p: 0.9, frequency_penalty: 0.3, max_tokens: 320,
-  });
+  const ms = hooks.watchdogMs;
+  const stream = await withTimeout(engine.chat.completions.create({
+    messages, stream: true, temperature: 0.7, top_p: 0.9, frequency_penalty: 0.3, max_tokens: hooks.maxTokens,
+  }), ms, "start of answer");
+  const it = stream[Symbol.asyncIterator]();
   let text = "";
-  for await (const chunk of stream) {
+  while (true) {
+    const { value: chunk, done } = await withTimeout(it.next(), ms, "answer");
+    if (done) break;
     const piece = chunk.choices?.[0]?.delta?.content || "";
     if (piece) { text += piece; onToken?.(text); }
   }
@@ -364,16 +445,22 @@ async function generate(engine, messages, onToken) {
  * Stream an answer. Makes sure the engine is loaded first.
  * If the worker/GPU has died (ModelNotLoadedError and similar), reloads once and retries.
  */
-export async function streamChat(messages, onToken, { id, onProgress } = {}) {
-  const want = id || session.id;
-  await ensureEngine(want, { onProgress, forceReload: session.suspect && session.id === want });
-  try {
-    return await generate(session.engine, messages, onToken);
-  } catch (e) {
-    if (!isEngineLost(e)) throw e;
-    await ensureEngine(want, { onProgress, forceReload: true });
-    return await generate(session.engine, messages, onToken);
-  }
+export function streamChat(messages, onToken, { id, onProgress } = {}) {
+  return withLock(async () => {
+    const want = id || session.id;
+    await ensureEngineNow(want, { onProgress, forceReload: session.suspect && session.id === want });
+    try {
+      return await generate(session.engine, messages, onToken);
+    } catch (e) {
+      if (!isEngineLost(e)) throw e;
+      // The engine is gone (disposed, device lost, worker dead): drop it and build a brand-new one, never reuse the old object.
+      session.recoveries += 1;
+      session.suspect = true;
+      session.loaded = false;
+      await ensureEngineNow(want, { onProgress, forceReload: true });
+      return await generate(session.engine, messages, onToken);
+    }
+  });
 }
 
 export function errorKey(e, { modelKey } = {}) {
@@ -381,8 +468,8 @@ export function errorKey(e, { modelKey } = {}) {
   const large = modelKey === "better";
   if (/quota|QuotaExceeded|storage/i.test(msg)) return "err.storage";
   if (/out of memory|OOM|maxBufferSize|maxStorageBufferBindingSize|allocat/i.test(msg)) return large ? "err.memoryLarge" : "err.memory";
-  if (/device (was )?lost|Instance reference|Instance dropped|DeviceLost/i.test(msg)) return large ? "err.memoryLarge" : "err.devicelost";
-  if (/ModelNotLoaded|not loaded before trying to complete/i.test(msg)) return "err.reloadfailed";
+  if (/disposed|device (was )?lost|Instance reference|Instance dropped|DeviceLost/i.test(msg)) return large ? "err.memoryLarge" : "err.devicelost";
+  if (/ModelNotLoaded|not loaded before trying to complete|EngineTimeout/i.test(msg)) return "err.reloadfailed";
   if (/fetch|network|NetworkError/i.test(msg)) return "err.network";
   return "err.other";
 }
@@ -398,7 +485,7 @@ function exposeTest() {
   if (typeof window === "undefined" || !hooks.mock) return;
   window.__friendTest = {
     simulateWorkerCrash, markSuspect, isLoaded, isLoading, isSuspect, getSession,
-    configureLlm, currentEngineId, ensureEngine, unloadSession,
+    configureLlm, currentEngineId, ensureEngine, unloadSession, onGpuLost,
   };
 }
 exposeTest();

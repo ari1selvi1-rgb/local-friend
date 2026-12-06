@@ -140,3 +140,6 @@ progress { width: 100%; height: 10px; }
 .err-details { margin-top: 8px; font-size: 13px; }
 .err-details summary { cursor: pointer; font-weight: 700; }
 .err-details pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 11px; line-height: 1.35; margin: 6px 0 0; opacity: .85; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+
+.title { display: flex; flex-direction: column; line-height: 1.15; min-width: 0; }
+.ver { font-size: 10.5px; color: var(--muted); letter-spacing: .02em; font-variant-numeric: tabular-nums; }

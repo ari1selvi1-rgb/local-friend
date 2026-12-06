@@ -5,15 +5,16 @@ import { detectLanguage } from "./lang.js";
 import { t, setLang, getLang, browserLang, applyI18n, LANGS } from "./i18n.js";
 import * as store from "./store.js";
 import * as llm from "./llm.js";
+import { BUILD } from "./build.js";
 
-export const APP_VERSION = "0.1.1";
+export const APP_VERSION = "0.1.3";
 const $ = (id) => document.getElementById(id);
 const base = new URL("..", import.meta.url); // the app folder, works under any path (GitHub Pages)
 
 const state = {
   gpu: null, f16: true, modelKey: "small", engine: null, engineId: null, loading: false,
   downloaded: {}, chat: store.newChat(), notes: [], busy: false,
-  langPref: "auto", convLang: null, progress: null,
+  langPref: "auto", convLang: null, progress: null, pendingBubble: null, swBuild: null, reloadWhenIdle: false,
 };
 
 // ---------- helpers ----------
@@ -48,12 +49,20 @@ function applyLanguage() {
   applyI18n();
   $("langSelect").value = state.langPref;
   document.querySelectorAll("[data-setlang]").forEach((b) => b.classList.toggle("on", b.dataset.setlang === getLang()));
-  $("versionLine").textContent = t("set.version", { v: APP_VERSION });
+  showVersion();
   renderHelp(); renderModels(); renderNotes(); renderChat(); updateStatus(); renderEmpty(); renderGpu();
   if (!$("sheet").classList.contains("hidden")) renderHistory();
 }
 $("langSelect").onchange = async (e) => { state.langPref = e.target.value; state.convLang = null; await store.setSetting("lang", state.langPref); applyLanguage(); };
 document.querySelectorAll("[data-setlang]").forEach((b) => (b.onclick = async () => { state.langPref = b.dataset.setlang; await store.setSetting("lang", state.langPref); applyLanguage(); }));
+
+// ---------- version (visible, so a screenshot shows which copy is running) ----------
+function showVersion() {
+  const build = BUILD.slice(0, 6);
+  $("ver").textContent = `v${APP_VERSION} · ${build}`;
+  const sw = state.swBuild && state.swBuild !== BUILD ? ` · sw ${state.swBuild.slice(0, 6)}` : "";
+  $("versionLine").textContent = `${t("set.version", { v: APP_VERSION })} Build ${build}${sw}.`;
+}
 
 // ---------- tabs ----------
 function showTab(name) {
@@ -100,14 +109,15 @@ function crisisCard(msg) {
 
 // ---------- chat view ----------
 function scrollDown() { const c = $("chat"); requestAnimationFrame(() => { c.scrollTop = c.scrollHeight; }); }
-function bubble(role, text) { const b = el("div", `bubble ${role === "user" ? "user" : "ai"}`, text); return b; }
+function bubble(role, text, isError = false) { return el("div", `bubble ${isError ? "err" : role === "user" ? "user" : "ai"}`, text); }
 function renderChat() {
   const c = $("chat");
   const empty = $("emptyChat");
   c.replaceChildren(empty);
   const msgs = state.chat.messages;
   empty.classList.toggle("hidden", msgs.length > 0);
-  for (const m of msgs) c.append(m.role === "card" ? crisisCard(m) : bubble(m.role, m.text));
+  for (const m of msgs) c.append(m.role === "card" ? crisisCard(m) : bubble(m.role, m.text, !!m.error));
+  if (state.pendingBubble) c.append(state.pendingBubble); // an answer that is still being written
   scrollDown();
 }
 
@@ -142,12 +152,12 @@ function setBusy(on) {
   state.busy = on;
   $("send").classList.toggle("hidden", on);
   $("stop").classList.toggle("hidden", !on);
-  $("input").disabled = false;
+  $("send").disabled = on;
 }
 
 async function send(raw) {
   const text = String(raw ?? "").trim();
-  if (!text || state.busy) return;
+  if (!text) return;
   const det = detectLanguage(text);
   if (det) state.convLang = det;
   const lang = replyLang();
@@ -170,6 +180,9 @@ async function send(raw) {
     return;
   }
 
+  // One answer at a time. The text stays in the box so nothing is lost.
+  if (state.busy) { showHint(t("chat.wait")); return; }
+
   // The model is only needed after the safety checks. If it is cached but not
   // in memory (or the worker was killed), we load/reload it instead of failing.
   if (state.gpu && !state.gpu.ok) {
@@ -185,10 +198,11 @@ async function send(raw) {
   $("input").value = ""; autosize();
   renderChat(); renderEmpty();
   const out = bubble("ai", "…");
+  state.pendingBubble = out;
   $("chat").append(out); scrollDown();
   setBusy(true);
   try {
-    const history = chat.messages.filter((m) => m.role === "user" || m.role === "assistant");
+    const history = chat.messages.filter((m) => (m.role === "user" || m.role === "assistant") && !m.error);
     const messages = buildMessages({ history, lang, notes: state.notes, crisis: crisisRecent() });
     const id = state.engineId || await llm.resolveModelId(state.modelKey, state.f16);
     if (!llm.isLoaded() || llm.isSuspect() || llm.isLoading()) showHint(t("status.loading"));
@@ -206,11 +220,13 @@ async function send(raw) {
     out.className = "bubble err";
     out.replaceChildren(document.createTextNode(friendly));
     attachDetails(out, detail);
-    chat.messages.push({ role: "assistant", text: friendly, local: true, ts: Date.now() });
+    chat.messages.push({ role: "assistant", text: friendly, local: true, error: true, ts: Date.now() });
     await persist();
   } finally {
+    state.pendingBubble = null;
     setBusy(false);
     scrollDown();
+    if (state.reloadWhenIdle) location.reload();
   }
 }
 
@@ -408,6 +424,68 @@ async function setupInstallTip() {
   $("installTipClose").onclick = () => { $("installTip").classList.add("hidden"); store.setSetting("hideInstallTip", true); };
 }
 
+// ---------- updates: an installed copy must replace itself ----------
+// An installed web app is served from its own cache. Without this, an old copy can run for a long time:
+// iOS only looks for a new service worker when the page is opened from scratch. So we ask often, we ask the
+// network directly (no HTTP cache), reload once when a new version takes over, and as a last resort
+// clear our own caches and service worker and start fresh. Chats and notes live in IndexedDB and are not touched.
+const swVersionOf = (text) => /const VERSION = "([^"]+)"/.exec(text || "")?.[1] || null;
+function askController() {
+  return new Promise((resolve) => {
+    const c = navigator.serviceWorker.controller;
+    if (!c) return resolve(null);
+    const ch = new MessageChannel();
+    const timer = setTimeout(() => resolve(null), 1500);
+    ch.port1.onmessage = (e) => { clearTimeout(timer); resolve(e.data?.version || null); };
+    c.postMessage({ type: "version" }, [ch.port2]);
+  });
+}
+function reloadForUpdate() {
+  if (state.busy) { state.reloadWhenIdle = true; return; } // never cut an answer in half
+  location.reload();
+}
+async function hardReset() {
+  const tried = Number(sessionStorage.getItem("friend-hard-reset") || 0);
+  if (tried >= 1) return;
+  sessionStorage.setItem("friend-hard-reset", String(tried + 1));
+  try { for (const r of await navigator.serviceWorker.getRegistrations()) await r.unregister(); } catch { /* ignore */ }
+  try { for (const k of await caches.keys()) if (k.startsWith("local-friend-app-")) await caches.delete(k); } catch { /* ignore */ }
+  reloadForUpdate();
+}
+async function checkForUpdate(reg) {
+  if (!navigator.onLine) return;
+  try { await reg.update(); } catch { /* offline or blocked: try again later */ }
+  try {
+    const res = await fetch(new URL("sw.js", base), { cache: "no-store" });
+    if (!res.ok) return;
+    const latest = swVersionOf(await res.text());
+    state.swBuild = await askController();
+    showVersion();
+    if (!latest || latest === BUILD) return;
+    // The server has a newer build than the one running. Give the normal update a few seconds, then force it.
+    await new Promise((r) => setTimeout(r, 6000));
+    const now = await askController();
+    if (now !== latest) await hardReset();
+  } catch { /* offline: fine */ }
+}
+async function setupUpdates() {
+  if (!("serviceWorker" in navigator)) return;
+  const hadController = !!navigator.serviceWorker.controller;
+  let reloading = false;
+  navigator.serviceWorker.addEventListener("controllerchange", () => {
+    if (!hadController || reloading) return; // the very first install does not need a reload
+    reloading = true;
+    reloadForUpdate();
+  });
+  let reg;
+  try { reg = await navigator.serviceWorker.register(new URL("sw.js", base), { updateViaCache: "none" }); } catch { return; }
+  navigator.serviceWorker.ready.then(async () => { state.swBuild = await askController(); showVersion(); });
+  checkForUpdate(reg);
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) checkForUpdate(reg); });
+  window.addEventListener("online", () => checkForUpdate(reg));
+  setInterval(() => checkForUpdate(reg), 30 * 60 * 1000);
+}
+
 // ---------- start ----------
 async function init() {
   const pref = await store.getSetting("lang");
@@ -419,7 +497,7 @@ async function init() {
   if (!(await store.getSetting("ack"))) openDisclaimer();
   setupInstallTip();
 
-  if ("serviceWorker" in navigator) navigator.serviceWorker.register(new URL("sw.js", base)).catch(() => {});
+  setupUpdates();
 
   llm.setSessionListener((sess) => {
     state.engine = sess.loaded ? sess.engine : null;

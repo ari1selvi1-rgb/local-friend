@@ -16,6 +16,19 @@ test("sw.js file list is up to date and every file exists", () => {
   }
 });
 
+test("updates apply themselves: build id matches the service worker, version is visible, update code is in place", () => {
+  const sw = read("sw.js"); const build = read("js/build.js"); const app = read("js/app.js"); const html = read("index.html");
+  const swV = /const VERSION = "([^"]+)"/.exec(sw)[1];
+  assert.equal(/BUILD = "([^"]+)"/.exec(build)[1], swV, "js/build.js and sw.js must carry the same id");
+  assert.match(sw, /skipWaiting\(\)/); assert.match(sw, /clients\.claim\(\)/);
+  assert.match(sw, /client\.navigate\(client\.url\)/, "the new worker reloads windows that run an older version");
+  assert.match(sw, /type === "version"/);
+  assert.match(app, /updateViaCache: "none"/); assert.match(app, /reg\.update\(\)/); assert.match(app, /controllerchange/); assert.match(app, /visibilitychange/);
+  assert.match(app, /cache: "no-store"/);
+  assert.ok(html.includes('id="ver"'), "the version is shown in the header");
+  assert.ok(JSON.parse(sw.match(/const PRECACHE = (\[[\s\S]*?\]);/)[1]).includes("js/build.js"));
+});
+
 test("manifest and index.html are set up for the iPhone home screen", () => {
   const m = JSON.parse(read("manifest.webmanifest"));
   assert.equal(m.display, "standalone");

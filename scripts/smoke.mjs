@@ -137,6 +137,37 @@ async function say(page, text, expectBubbles) {
   const afterFail = await page.locator(".bubble.ai").last().innerText();
   check(!/ModelNotLoaded|Something went wrong/i.test(afterFail) && afterFail.length > 10, "ModelNotLoadedError once is retried automatically; user sees an answer");
 
+  // "Object has already been disposed" (WebLLM freed the model after a GPU reset): fresh engine, normal answer
+  await page.evaluate(() => window.__friendTest.configureLlm({ disposedNext: 1 }));
+  await say(page, "I always mess everything up", 1);
+  const afterDisposed = await page.locator(".bubble.ai").last().innerText();
+  check(!/disposed|ModelNotLoaded|Something went wrong/i.test(afterDisposed) && afterDisposed.length > 10, "“Object has already been disposed” is recovered with a fresh engine; user sees an answer");
+  await page.evaluate(() => window.__friendTest.onGpuLost({ reason: "unknown" }));
+  check(!(await page.evaluate(() => window.__friendTest.isLoaded())), "GPU device lost → the app stops claiming the model is loaded");
+  await say(page, "I had a really bad day", 1);
+  const afterLost = await page.locator(".bubble.ai").last().innerText();
+  check(!/disposed|ModelNotLoaded|Something went wrong/i.test(afterLost) && afterLost.length > 10, "after a device-lost event the next message reloads and is answered");
+
+  // The version is visible so a screenshot proves which copy is running
+  const verText = (await page.textContent("#ver")).trim();
+  check(/^v\d+\.\d+\.\d+ · [0-9a-f]{6}$/.test(verText), `the header shows the version and build id (${verText})`);
+
+  // A frozen worker never throws: the watchdog turns it into a reload + retry, and a second send while busy is held back
+  await page.evaluate(() => window.__friendTest.configureLlm({ hangNext: 1, watchdogMs: 2500 }));
+  await page.fill("#input", "Slow message, the worker is frozen");
+  await page.click("#send");
+  await page.waitForSelector("#stop:not(.hidden)");
+  await page.fill("#input", "A second message too early");
+  await page.evaluate(() => document.getElementById("composer").requestSubmit()); // the send button is hidden while busy; this is the "try anyway" path
+  check(/still answering/.test(await page.textContent("#chatHint")), "second message while the first is pending → “one moment”, not an error");
+  check((await page.inputValue("#input")) === "A second message too early", "…and the unsent text stays in the box");
+  await page.waitForFunction(() => !document.querySelector("#stop:not(.hidden)"), null, { timeout: 20000 });
+  const afterHang = await page.locator(".bubble.ai").last().innerText();
+  check(!/ModelNotLoaded|Something went wrong|timed out/i.test(afterHang) && afterHang.length > 10, "a frozen worker is recovered by the watchdog: the message is answered");
+  check((await page.locator(".bubble.err").count()) === 0, "no error bubble anywhere in the conversation");
+  await page.evaluate(() => window.__friendTest.configureLlm({ watchdogMs: 60000 }));
+  await page.fill("#input", "");
+
   // notes
   await tab(page, "me");
   await page.fill("#noteInput", "my dog is called Max");
@@ -229,6 +260,29 @@ async function say(page, text, expectBubbles) {
   await accept(page);
   await tab(page, "me");
   check(/Nothing yet/.test(await page.textContent("#notes")), "…and the notes are gone");
+  await browser.close();
+}
+
+// ---------- 2b. Busy AI: crisis help still shows at once ----------
+{
+  const browser = await chromium.launch({ executablePath: CHROME });
+  const { page } = await newContext(browser);
+  await page.goto(`${url}?mock-ai`);
+  await ready(page);
+  await accept(page);
+  await page.click("#emptyGet");
+  await page.waitForFunction(() => /Test mode/.test(document.querySelector("#status").textContent), null, { timeout: 15000 });
+  await page.evaluate(() => window.__friendTest.configureLlm({ hangNext: 1, watchdogMs: 4000 }));
+  await page.fill("#input", "Slow message, the worker is frozen");
+  await page.click("#send");
+  await page.waitForSelector("#stop:not(.hidden)");
+  await page.fill("#input", "je veux me tuer");
+  await page.evaluate(() => document.getElementById("composer").requestSubmit());
+  await page.waitForFunction(() => document.querySelectorAll(".crisis").length === 1, null, { timeout: 3000 });
+  check(true, "a crisis message gets the help card immediately even while the AI is busy");
+  check(await page.isVisible(".crisis a[href='tel:147']"), "…with the 147 call link");
+  await page.waitForFunction(() => !document.querySelector("#stop:not(.hidden)"), null, { timeout: 20000 });
+  check((await page.locator(".bubble.err").count()) === 0, "…and the frozen message still ends without an error bubble");
   await browser.close();
 }
 

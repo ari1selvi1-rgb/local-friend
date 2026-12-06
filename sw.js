@@ -1,8 +1,7 @@
-// Service worker: keeps the app working with no internet.
-// release 0.1.1 — model-load lifecycle fix (cached vs loaded).
+// Service worker: keeps the app working with no internet, and replaces itself when a new version is published.
 // The file list below is written by `npm run precache` (scripts/precache.mjs). Do not edit it by hand.
 /* PRECACHE-START */
-const VERSION = "ff8baee1888b";
+const VERSION = "fdedfda21cd7";
 const PRECACHE = [
   "./",
   "css/app.css",
@@ -12,6 +11,7 @@ const PRECACHE = [
   "icons/icon-maskable-512.png",
   "index.html",
   "js/app.js",
+  "js/build.js",
   "js/crisis.js",
   "js/i18n.js",
   "js/lang.js",
@@ -24,7 +24,8 @@ const PRECACHE = [
 ];
 /* PRECACHE-END */
 
-const APP_CACHE = `local-friend-app-${VERSION}`;
+const PREFIX = "local-friend-app-";
+const APP_CACHE = `${PREFIX}${VERSION}`;
 
 self.addEventListener("install", (event) => {
   event.waitUntil((async () => {
@@ -36,11 +37,26 @@ self.addEventListener("install", (event) => {
 
 self.addEventListener("activate", (event) => {
   event.waitUntil((async () => {
+    let replacedOld = false;
     for (const key of await caches.keys()) {
-      if (key.startsWith("local-friend-app-") && key !== APP_CACHE) await caches.delete(key);
+      if (key.startsWith(PREFIX) && key !== APP_CACHE) { await caches.delete(key); replacedOld = true; }
     }
     await self.clients.claim();
+    // An older version of the app may still be open (even one that has no update code of its own).
+    // Reload those windows so they run the new files now instead of at some later visit.
+    // Not awaited on purpose: the reload is answered by this worker's own fetch handler, which cannot run until
+    // this activate step has finished, so waiting for it here would deadlock.
+    if (replacedOld) {
+      for (const client of await self.clients.matchAll({ type: "window", includeUncontrolled: true })) {
+        client.navigate(client.url).catch(() => { /* the page will pick the update up on its next open */ });
+      }
+    }
   })());
+});
+
+self.addEventListener("message", (event) => {
+  if (event.data?.type === "version") event.ports?.[0]?.postMessage({ version: VERSION });
+  if (event.data === "skip-waiting") self.skipWaiting();
 });
 
 const scopeUrl = new URL(self.registration.scope);
@@ -62,7 +78,9 @@ self.addEventListener("fetch", (event) => {
   }
 
   event.respondWith((async () => {
-    const hit = await caches.match(url.origin + url.pathname, { ignoreSearch: true });
+    // Only the current version's cache: a file from an older version must never be served.
+    const cache = await caches.open(APP_CACHE);
+    const hit = await cache.match(url.origin + url.pathname, { ignoreSearch: true });
     return hit || fetch(req);
   })());
 });

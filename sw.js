@@ -1,7 +1,8 @@
 // Service worker: keeps the app working with no internet.
+// release 0.1.1 — model-load lifecycle fix (cached vs loaded).
 // The file list below is written by `npm run precache` (scripts/precache.mjs). Do not edit it by hand.
 /* PRECACHE-START */
-const VERSION = "5960fced7d78";
+const VERSION = "ff8baee1888b";
 const PRECACHE = [
   "./",
   "css/app.css",

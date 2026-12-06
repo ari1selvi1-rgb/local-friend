@@ -136,3 +136,7 @@ progress { width: 100%; height: 10px; }
 .disc li { margin: 8px 0; }
 .lang-row { display: flex; gap: 8px; justify-content: center; margin-top: 8px; }
 .chip.on { background: var(--soft); border-color: var(--accent); color: var(--accent); font-weight: 700; }
+
+.err-details { margin-top: 8px; font-size: 13px; }
+.err-details summary { cursor: pointer; font-weight: 700; }
+.err-details pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 11px; line-height: 1.35; margin: 6px 0 0; opacity: .85; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }

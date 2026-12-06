@@ -101,6 +101,14 @@ async function say(page, text, expectBubbles) {
   await page.waitForFunction(() => /Test mode/.test(document.querySelector("#status").textContent), null, { timeout: 15000 });
   check(true, "AI downloaded and started (test engine)");
 
+  // Reopen with the model already cached: the pill must say Loading, not Ready, until this session has loaded it.
+  await page.reload();
+  await ready(page);
+  const st = await page.textContent("#status");
+  check(/Loading/.test(st) && !/Test mode|🟢/.test(st), `reopen with cached model: pill is Loading, not Ready (${st.trim()})`);
+  await page.waitForFunction(() => /Test mode/.test(document.querySelector("#status").textContent), null, { timeout: 15000 });
+  check(await page.evaluate(() => window.__friendTest.isLoaded()), "reopen: engine is loaded in this session before Ready");
+
   await say(page, "I had a really bad day and I always mess everything up", 1);
   let p = await lastPrompt(page);
   check(p[0].role === "system" && /not a therapist/i.test(p[0].content) && /NOT A YES-MAN/.test(p[0].content), "the AI is told its personality (honest, not a yes-man, not a therapist)");
@@ -115,6 +123,19 @@ async function say(page, text, expectBubbles) {
   p = await lastPrompt(page);
   check(/Reply in German/.test(p[0].content), "German message → asked to reply in German");
   await shot(page, "04-chat.png");
+
+  // Worker crash mid-session (iOS killed the engine, JS object still around)
+  await page.evaluate(() => window.__friendTest.simulateWorkerCrash());
+  check(await page.evaluate(() => window.__friendTest.isSuspect() && !window.__friendTest.isLoaded()), "worker crash: session is no longer treated as Ready");
+  await say(page, "I had a really bad day", 1);
+  const afterCrash = await page.locator(".bubble.ai").last().innerText();
+  check(!/ModelNotLoaded|Something went wrong/i.test(afterCrash) && afterCrash.length > 10, "after a worker crash, the next message reloads and answers (no stack trace)");
+
+  // Engine throws ModelNotLoadedError once: auto retry
+  await page.evaluate(() => window.__friendTest.configureLlm({ failNext: 1 }));
+  await say(page, "I always mess everything up", 1);
+  const afterFail = await page.locator(".bubble.ai").last().innerText();
+  check(!/ModelNotLoaded|Something went wrong/i.test(afterFail) && afterFail.length > 10, "ModelNotLoadedError once is retried automatically; user sees an answer");
 
   // notes
   await tab(page, "me");

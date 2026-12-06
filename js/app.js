@@ -6,7 +6,7 @@ import { t, setLang, getLang, browserLang, applyI18n, LANGS } from "./i18n.js";
 import * as store from "./store.js";
 import * as llm from "./llm.js";
 
-export const APP_VERSION = "0.1.0";
+export const APP_VERSION = "0.1.1";
 const $ = (id) => document.getElementById(id);
 const base = new URL("..", import.meta.url); // the app folder, works under any path (GitHub Pages)
 
@@ -21,8 +21,25 @@ const isStandalone = () => matchMedia("(display-mode: standalone)").matches || n
 const isIOS = () => /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
 const fmtMB = (mb) => (mb >= 1000 ? `${(mb / 1000).toFixed(1)} GB` : `${Math.round(mb)} MB`);
 const currentId = () => llm.modelId(state.modelKey, state.f16);
+const isCached = (key = state.modelKey) => !!(state.downloaded[llm.modelId(key, true)] || state.downloaded[llm.modelId(key, false)]);
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
 function setMsg(node, text, cls = "") { node.textContent = text; node.className = `msg ${cls}${text ? "" : " hidden"}`; }
+function describeError(e) {
+  const key = llm.errorKey(e, { modelKey: state.modelKey });
+  return { key, friendly: t(key), detail: llm.errorDetail(e) };
+}
+function attachDetails(parent, detail) {
+  if (!detail) return;
+  const d = el("details", "err-details");
+  d.append(el("summary", "", t("chat.details")), el("pre", "", detail));
+  parent.append(d);
+}
+function showFriendlyError(node, e) {
+  const { friendly, detail } = describeError(e);
+  node.className = "msg bad";
+  node.replaceChildren(document.createTextNode(friendly));
+  attachDetails(node, detail);
+}
 const replyLang = () => state.convLang || getLang();
 
 // ---------- language ----------
@@ -46,7 +63,7 @@ function showTab(name) {
 }
 document.querySelectorAll(".tab").forEach((b) => (b.onclick = () => showTab(b.dataset.tab)));
 $("noteHelp").onclick = () => showTab("help");
-$("status").onclick = () => showTab(state.engine ? "chat" : "settings");
+$("status").onclick = () => showTab(llm.isLoaded() ? "chat" : "settings");
 
 // ---------- helplines (used by the crisis card and the Get help tab) ----------
 function resourceNode(key, lang) {
@@ -96,15 +113,16 @@ function renderChat() {
 
 function renderEmpty() {
   const get = $("emptyGet");
-  const ready = !!state.engine;
+  const ready = llm.isLoaded();
   const noGpu = state.gpu && !state.gpu.ok;
-  get.classList.toggle("hidden", !(state.gpu?.ok && !ready && !state.loading && !state.downloaded[currentId()]));
-  get.textContent = t("empty.get", { mb: fmtMB(llm.MODELS[state.modelKey].downloadMB) });
+  const busy = state.loading || llm.isLoading();
+  get.classList.toggle("hidden", !(state.gpu?.ok && !ready && !busy));
+  get.textContent = isCached() ? t("model.use") : t("empty.get", { mb: fmtMB(llm.MODELS[state.modelKey].downloadMB) });
   $("emptyNoGpu").classList.toggle("hidden", !noGpu);
   $("ob-install").classList.toggle("done", isStandalone() || !isIOS());
-  $("ob-ai").classList.toggle("done", ready || !!state.downloaded[currentId()]);
+  $("ob-ai").classList.toggle("done", ready);
   $("ob-chat").classList.toggle("done", state.chat.messages.length > 0);
-  $("emptyLoad").classList.toggle("hidden", !state.loading);
+  $("emptyLoad").classList.toggle("hidden", !busy);
 }
 $("emptyGet").onclick = () => startModel(state.modelKey);
 
@@ -152,8 +170,14 @@ async function send(raw) {
     return;
   }
 
-  if (!state.engine) {
-    showHint(state.gpu && !state.gpu.ok ? t("chat.nogpu") : t("chat.needai"));
+  // The model is only needed after the safety checks. If it is cached but not
+  // in memory (or the worker was killed), we load/reload it instead of failing.
+  if (state.gpu && !state.gpu.ok) {
+    showHint(t("chat.nogpu"));
+    return;
+  }
+  if (!llm.isLoaded() && !llm.isLoading() && !isCached() && !state.engine) {
+    showHint(t("chat.needai"));
     return;
   }
   showHint("");
@@ -166,7 +190,11 @@ async function send(raw) {
   try {
     const history = chat.messages.filter((m) => m.role === "user" || m.role === "assistant");
     const messages = buildMessages({ history, lang, notes: state.notes, crisis: crisisRecent() });
-    let full = await llm.streamChat(state.engine, messages, (s) => { out.textContent = s; scrollDown(); });
+    const id = state.engineId || await llm.resolveModelId(state.modelKey, state.f16);
+    if (!llm.isLoaded() || llm.isSuspect() || llm.isLoading()) showHint(t("status.loading"));
+    const onProgress = (r) => { setProgress(r.progress ?? 0, r.text || ""); updateStatus(); };
+    let full = await llm.streamChat(messages, (s) => { showHint(""); out.textContent = s; scrollDown(); }, { id, onProgress });
+    showHint("");
     full = full.trim();
     if (!full) full = "…";
     if (unsafeReply(full)) full = t("chat.unsafe", {}, lang);
@@ -174,8 +202,12 @@ async function send(raw) {
     chat.messages.push({ role: "assistant", text: full, ts: Date.now() });
     await persist();
   } catch (e) {
+    const { friendly, detail } = describeError(e);
     out.className = "bubble err";
-    out.textContent = t("chat.error", { msg: String(e?.message || e) }, getLang());
+    out.replaceChildren(document.createTextNode(friendly));
+    attachDetails(out, detail);
+    chat.messages.push({ role: "assistant", text: friendly, local: true, ts: Date.now() });
+    await persist();
   } finally {
     setBusy(false);
     scrollDown();
@@ -247,10 +279,16 @@ $("notesDeleteAll").onclick = async () => { await store.deleteAllNotes(); state.
 function updateStatus() {
   const pill = $("status");
   pill.className = "pill";
-  if (state.loading) pill.textContent = t("status.loading");
-  else if (state.engine) { pill.textContent = state.engine.mock ? t("status.test") : t("status.ready"); pill.classList.add("ok"); }
-  else if (state.gpu && !state.gpu.ok) { pill.textContent = t("status.nogpu"); pill.classList.add("bad"); }
-  else if (state.gpu && state.downloaded[currentId()]) pill.textContent = t("status.downloaded");
+  const kind = llm.statusKind({
+    loading: state.loading || llm.isLoading(),
+    loaded: llm.isLoaded(),
+    gpuOk: state.gpu ? state.gpu.ok : undefined,
+    downloaded: isCached(),
+  });
+  if (kind === "loading") pill.textContent = t("status.loading");
+  else if (kind === "ready") { pill.textContent = (state.engine?.mock || llm.isMock()) ? t("status.test") : t("status.ready"); pill.classList.add("ok"); }
+  else if (kind === "nogpu") { pill.textContent = t("status.nogpu"); pill.classList.add("bad"); }
+  else if (kind === "downloaded") pill.textContent = t("status.downloaded");
   else pill.textContent = t("status.get");
 }
 
@@ -270,7 +308,9 @@ function renderModels() {
   for (const key of Object.keys(llm.MODELS)) {
     const m = llm.MODELS[key];
     const id = llm.modelId(key, state.f16);
-    const loaded = state.engine && state.engineId === id;
+    const actual = state.engineId;
+    const loaded = llm.isLoaded() && (actual === id || actual === llm.otherId(id));
+    const cached = !!(state.downloaded[id] || state.downloaded[llm.otherId(id)]);
     const card = el("div", `model${state.modelKey === key ? " active" : ""}`);
     card.dataset.model = key;
     card.append(el("div", "mt", t(`model.${key}`)), el("div", "md", t(`model.${key}.d`)),
@@ -279,19 +319,22 @@ function renderModels() {
     const main = el("button", "go");
     main.type = "button";
     if (loaded) { main.textContent = `✔ ${t("model.ready")}`; main.disabled = true; main.className = ""; }
-    else if (state.downloaded[id]) main.textContent = t("model.use");
+    else if (cached) main.textContent = t("model.use");
     else main.textContent = t("model.download", { mb: fmtMB(m.downloadMB) });
     main.disabled = main.disabled || state.loading;
     main.onclick = () => startModel(key);
     bar.append(main);
-    if (state.downloaded[id]) {
+    if (cached) {
       const rm = el("button", "", t("model.delete"));
       rm.type = "button";
-      rm.disabled = state.loading;
+      rm.disabled = state.loading || llm.isLoading();
       rm.onclick = async () => {
-        if (loaded) { try { await state.engine.unload?.(); } catch { /* ignore */ } state.engine = null; state.engineId = null; }
         await llm.deleteDownloaded(id);
         state.downloaded[id] = false;
+        const alt = llm.otherId(id);
+        if (alt) state.downloaded[alt] = false;
+        state.engine = llm.isLoaded() ? state.engine : null;
+        state.engineId = llm.currentEngineId();
         renderModels(); updateStatus(); renderEmpty();
       };
       bar.append(rm);
@@ -307,28 +350,34 @@ function setProgress(p, text) {
   $("loadText").textContent = text || ""; $("emptyText").textContent = text || "";
 }
 
-async function startModel(key) {
-  if (state.loading) return;
+async function startModel(key, { forceReload = false } = {}) {
+  if ((state.loading || llm.isLoading()) && !forceReload) return state._loadPromise;
   state.modelKey = key;
-  store.setSetting("model", key).catch(() => {});
-  const id = currentId();
-  if (state.engine) { try { await state.engine.unload?.(); } catch { /* ignore */ } state.engine = null; state.engineId = null; }
-  state.loading = true;
-  setMsg($("aiMsg"), "");
+  state.loading = true; // before any await, so the pill never flashes Ready/downloaded
   renderModels(); updateStatus(); renderEmpty(); setProgress(0, "");
-  try {
-    state.engine = await llm.loadEngine(id, (r) => setProgress(r.progress ?? 0, r.text || ""));
-    state.engineId = id;
-    state.downloaded[id] = true;
-  } catch (e) {
-    const k = llm.errorKey(e);
-    const detail = k === "err.other" ? ` ${String(e?.message || e).slice(0, 160)}` : "";
-    setMsg($("aiMsg"), t(k) + detail, "bad");
-  } finally {
-    state.loading = false;
-    setProgress(1, "");
-    renderModels(); updateStatus(); renderEmpty();
-  }
+  store.setSetting("model", key).catch(() => {});
+  const id = await llm.resolveModelId(key, state.f16);
+  setMsg($("aiMsg"), "");
+  const work = (async () => {
+    try {
+      const engine = await llm.ensureEngine(id, { forceReload, onProgress: (r) => setProgress(r.progress ?? 0, r.text || "") });
+      state.engine = engine;
+      state.engineId = llm.currentEngineId();
+      state.downloaded[state.engineId] = true;
+      state.downloaded[id] = true;
+    } catch (e) {
+      state.engine = null;
+      state.engineId = null;
+      showFriendlyError($("aiMsg"), e);
+    } finally {
+      state.loading = llm.isLoading();
+      setProgress(state.loading ? ($("loadBar").value || 0) : 1, "");
+      if (!state.loading) setProgress(1, "");
+      renderModels(); updateStatus(); renderEmpty();
+    }
+  })();
+  state._loadPromise = work;
+  return work;
 }
 
 // ---------- privacy ----------
@@ -372,11 +421,51 @@ async function init() {
 
   if ("serviceWorker" in navigator) navigator.serviceWorker.register(new URL("sw.js", base)).catch(() => {});
 
+  llm.setSessionListener((sess) => {
+    state.engine = sess.loaded ? sess.engine : null;
+    state.engineId = sess.loaded ? sess.id : null;
+    state.loading = sess.loading;
+    if (document.body.dataset.ready) { updateStatus(); renderModels(); renderEmpty(); }
+  });
+
   state.gpu = await llm.checkWebGPU();
   state.f16 = state.gpu.f16 !== false;
-  if (state.gpu.ok) for (const key of Object.keys(llm.MODELS)) { const id = llm.modelId(key, state.f16); state.downloaded[id] = await llm.isDownloaded(id); }
+  if (state.gpu.ok) {
+    for (const key of Object.keys(llm.MODELS)) {
+      for (const f16 of [true, false]) {
+        const mid = llm.modelId(key, f16);
+        state.downloaded[mid] = await llm.isDownloaded(mid);
+      }
+    }
+  }
   renderGpu(); renderModels(); updateStatus(); renderEmpty();
+  const shouldAutoLoad = state.gpu.ok && isCached();
+  if (shouldAutoLoad) startModel(state.modelKey); // sets Loading before we reveal the UI
   document.body.dataset.ready = "1";
-  if (state.gpu.ok && state.downloaded[currentId()]) startModel(state.modelKey);
+  updateStatus(); renderEmpty();
+  watchLifecycle();
 }
+
+function watchLifecycle() {
+  let hiddenAt = 0;
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) hiddenAt = Date.now();
+    else {
+      if (hiddenAt && Date.now() - hiddenAt > 3000) llm.markSuspect();
+      maybeReloadInBackground();
+    }
+  });
+  window.addEventListener("pagehide", () => llm.markSuspect());
+  window.addEventListener("freeze", () => llm.markSuspect());
+  window.addEventListener("pageshow", (e) => {
+    if (e.persisted) { llm.markSuspect(); maybeReloadInBackground(); }
+  });
+}
+
+async function maybeReloadInBackground() {
+  if (llm.isLoaded() && !llm.isSuspect()) return;
+  if (!state.gpu?.ok || !isCached()) return;
+  startModel(state.modelKey, { forceReload: llm.isSuspect() || !!state.engine });
+}
+
 init();

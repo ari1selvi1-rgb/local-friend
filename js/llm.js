@@ -1,13 +1,33 @@
 // On-device AI with WebLLM (MLC). Runs on the phone's graphics chip through WebGPU.
 // The model is downloaded once from Hugging Face and then kept in the browser cache.
+//
+// Cached (on disk) and loaded (in memory, this session) are different things.
+// "Ready" must only be shown after a load in *this* session has actually finished.
+// iOS may freeze or kill the web worker (or the GPU) while the page's JS is still
+// around; in that case the engine object looks fine but it cannot answer.
 
 export const MODELS = {
   small: { key: "small", base: "Qwen2.5-0.5B-Instruct", downloadMB: 280, memoryMB: 950 },
   better: { key: "better", base: "Qwen2.5-1.5B-Instruct", downloadMB: 870, memoryMB: 1650 },
 };
 
-const MOCK = typeof location !== "undefined" && new URLSearchParams(location.search).has("mock-ai");
-export const isMock = () => MOCK;
+const params = typeof location !== "undefined" ? new URLSearchParams(location.search) : new URLSearchParams();
+const URL_MOCK = params.has("mock-ai");
+
+const hooks = {
+  mock: URL_MOCK,
+  instant: false,
+  failNext: 0,
+  loadCount: 0,
+  loadImpl: null,
+};
+
+export const isMock = () => hooks.mock;
+export function configureLlm(opts = {}) {
+  if (opts.reset) resetSession();
+  for (const k of Object.keys(opts)) if (k !== "reset") hooks[k] = opts[k];
+  exposeTest();
+}
 
 let webllm = null;
 async function lib() {
@@ -17,7 +37,7 @@ async function lib() {
 
 /** Can this browser run the AI? {ok, f16, reason} */
 export async function checkWebGPU() {
-  if (MOCK) return { ok: true, f16: true, mock: true };
+  if (hooks.mock) return { ok: true, f16: true, mock: true };
   if (typeof navigator === "undefined" || !("gpu" in navigator)) return { ok: false, reason: "no-webgpu" };
   try {
     const adapter = await navigator.gpu.requestAdapter();
@@ -30,22 +50,136 @@ export async function checkWebGPU() {
 
 /** f16 builds are faster; older GPUs without shader-f16 get the f32 build of the same model. */
 export const modelId = (key, f16 = true) => `${MODELS[key].base}-${f16 ? "q4f16_1" : "q4f32_1"}-MLC`;
+export const otherId = (id) => {
+  if (!id) return null;
+  if (id.includes("-q4f16_1-")) return id.replace("-q4f16_1-", "-q4f32_1-");
+  if (id.includes("-q4f32_1-")) return id.replace("-q4f32_1-", "-q4f16_1-");
+  return null;
+};
+export const keyFromId = (id) => Object.keys(MODELS).find((k) => id && id.startsWith(MODELS[k].base)) || null;
+
+const memDownloaded = new Set();
+function mockCacheHas(id) {
+  if (hooks.downloaded) return hooks.downloaded.has(id);
+  if (memDownloaded.has(id)) return true;
+  try { return typeof localStorage !== "undefined" && localStorage.getItem("mock-ai-downloaded") === id; } catch { return false; }
+}
+function mockCacheAdd(id) {
+  memDownloaded.add(id);
+  try { localStorage.setItem("mock-ai-downloaded", id); } catch { /* node */ }
+  hooks.downloaded?.add(id);
+}
+function mockCacheRemove(id) {
+  memDownloaded.delete(id);
+  hooks.downloaded?.delete(id);
+  try { if (localStorage.getItem("mock-ai-downloaded") === id) localStorage.removeItem("mock-ai-downloaded"); } catch { /* node */ }
+}
 
 export async function isDownloaded(id) {
-  if (MOCK) return localStorage.getItem("mock-ai-downloaded") === id;
+  if (!id) return false;
+  if (hooks.mock) return mockCacheHas(id);
   try {
     const w = await lib();
     return await w.hasModelInCache(id, w.prebuiltAppConfig);
   } catch { return false; }
 }
 
-export async function deleteDownloaded(id) {
-  if (MOCK) { localStorage.removeItem("mock-ai-downloaded"); return; }
-  const w = await lib();
-  await w.deleteModelAllInfoInCache(id, w.prebuiltAppConfig);
+/** Prefer the GPU-matching build; if only the other build is cached, use that so we don't re-download. */
+export async function resolveModelId(key, preferF16 = true) {
+  const preferred = modelId(key, preferF16);
+  const other = modelId(key, !preferF16);
+  if (await isDownloaded(preferred)) return preferred;
+  if (await isDownloaded(other)) return other;
+  return preferred;
 }
 
-// ---- test mode (?mock-ai in the address): a scripted pretend AI. Never used otherwise. ----
+export async function deleteDownloaded(id) {
+  if (session.id === id || session.id === otherId(id)) await unloadSession();
+  if (hooks.mock) { mockCacheRemove(id); if (otherId(id)) mockCacheRemove(otherId(id)); return; }
+  const w = await lib();
+  await w.deleteModelAllInfoInCache(id, w.prebuiltAppConfig);
+  const alt = otherId(id);
+  if (alt) try { await w.deleteModelAllInfoInCache(alt, w.prebuiltAppConfig); } catch { /* ignore */ }
+}
+
+// ---- session: what is actually in memory right now ----
+const session = {
+  engine: null,
+  worker: null,
+  id: null,
+  loaded: false,
+  loading: null,
+  suspect: false,
+};
+let loadGen = 0;
+let listener = null;
+
+export const setSessionListener = (fn) => { listener = fn; };
+function snapshot() {
+  return {
+    engine: session.engine, id: session.id, loaded: session.loaded,
+    loading: !!session.loading, suspect: session.suspect,
+  };
+}
+function notify() { try { listener?.(snapshot()); } catch { /* UI shouldn't break the engine */ } }
+
+export const isLoaded = () => !!(session.loaded && session.engine && session.id && !session.suspect);
+export const isLoading = () => !!session.loading;
+export const isSuspect = () => session.suspect;
+export const currentEngineId = () => (session.loaded ? session.id : null);
+export const getSession = () => snapshot();
+export function markSuspect() {
+  if (session.engine || session.loaded) session.suspect = true;
+  notify();
+}
+
+export async function unloadSession() {
+  loadGen += 1;
+  const engine = session.engine;
+  const worker = session.worker;
+  session.engine = null;
+  session.worker = null;
+  session.loaded = false;
+  session.suspect = false;
+  session.id = null;
+  notify();
+  try { await engine?.unload?.(); } catch { /* already dead */ }
+  try { worker?.terminate?.(); } catch { /* already dead */ }
+}
+
+export function resetSession() {
+  try { session.worker?.terminate?.(); } catch { /* ignore */ }
+  session.engine = null;
+  session.worker = null;
+  session.id = null;
+  session.loaded = false;
+  session.loading = null;
+  session.suspect = false;
+  loadGen += 1;
+}
+
+/** Keep the engine object (so the UI might still think it is ready) but make the next generate fail — like iOS killing the worker. */
+export function simulateWorkerCrash() {
+  if (session.engine) session.engine.dead = true;
+  session.suspect = true;
+  notify();
+}
+
+export function isEngineLost(e) {
+  const msg = `${e?.name || ""} ${e?.message || e}`;
+  return /ModelNotLoaded|WorkerEngineModelNotLoaded|not loaded before trying to complete|DeviceLost|device (was )?lost|Instance (reference|dropped)|GPUDevice.*lost|worker.*(died|terminated|killed|error)|Failed to execute 'postMessage'/i.test(msg);
+}
+
+/** Pill / UI state. Ready is only when the model is in memory in this session. */
+export function statusKind({ loading, loaded, gpuOk, downloaded } = {}) {
+  if (loading) return "loading";
+  if (loaded) return "ready";
+  if (gpuOk === false) return "nogpu";
+  if (downloaded) return "downloaded";
+  return "get";
+}
+
+// ---- test / mock engine ----
 const SCRIPT = {
   en: [
     "That sounds like a really heavy day. It makes sense that you're tired. What was the hardest part of it?",
@@ -61,25 +195,35 @@ const SCRIPT = {
     "Ich höre dich. Ob « ich vermassle immer alles » wirklich stimmt, weiß ich nicht: Was ist heute genau schiefgelaufen, und was lief gut?",
   ],
 };
+
+function notLoadedError() {
+  const e = new Error("Model not loaded before trying to complete ChatCompletionRequest. Please ensure you have called MLCEngine.reload(model) to load the model before initiating APIs, or initialize your engine using CreateMLCEngine() with a valid model configuration.");
+  e.name = "ModelNotLoadedError";
+  return e;
+}
+
 function mockEngine(id) {
   let stop = false; let n = 0;
-  return {
+  const engine = {
     mock: true,
+    id,
+    dead: false,
     interruptGenerate() { stop = true; },
-    async unload() {},
+    async unload() { engine.dead = true; },
     chat: {
       completions: {
         async create(req) {
+          if (engine.dead) throw notLoadedError();
+          if (hooks.failNext > 0) { hooks.failNext -= 1; throw notLoadedError(); }
           stop = false;
-          window.__lastMessages = req.messages; // lets the automated test read what the AI was told
+          if (typeof window !== "undefined") window.__lastMessages = req.messages;
           const sys = req.messages[0].content;
           const lang = /Reply in French/.test(sys) ? "fr" : /Reply in German/.test(sys) ? "de" : "en";
-          const list = SCRIPT[lang];
-          const text = list[n++ % list.length];
+          const text = SCRIPT[lang][n++ % SCRIPT[lang].length];
           return (async function* () {
             for (const piece of text.match(/.{1,10}/gs)) {
               if (stop) return;
-              await new Promise((r) => setTimeout(r, 15));
+              if (!hooks.instant) await new Promise((r) => setTimeout(r, 15));
               yield { choices: [{ delta: { content: piece } }] };
             }
           })();
@@ -87,28 +231,124 @@ function mockEngine(id) {
       },
     },
   };
+  return engine;
 }
 
-/** Download (first time) and start the model. onProgress({progress: 0..1, text}) */
-export async function loadEngine(id, onProgress) {
-  if (MOCK) {
-    for (let i = 1; i <= 10; i++) { await new Promise((r) => setTimeout(r, 40)); onProgress?.({ progress: i / 10, text: `Test download ${i * 10}%` }); }
-    localStorage.setItem("mock-ai-downloaded", id);
-    return mockEngine(id);
+async function mockLoad(id, onProgress) {
+  hooks.loadCount = (hooks.loadCount || 0) + 1;
+  const steps = hooks.instant ? 1 : 10;
+  const delay = hooks.instant ? 0 : 40;
+  for (let i = 1; i <= steps; i++) {
+    if (delay) await new Promise((r) => setTimeout(r, delay));
+    onProgress?.({ progress: i / steps, text: `Test download ${Math.round((i / steps) * 100)}%` });
   }
+  mockCacheAdd(id);
+  return { engine: mockEngine(id), id, worker: null };
+}
+
+function watchWorker(worker) {
+  if (!worker) return;
+  const lost = () => { session.suspect = true; session.loaded = false; notify(); };
+  worker.addEventListener?.("error", lost);
+  worker.addEventListener?.("messageerror", lost);
+}
+
+async function realLoad(id, onProgress) {
+  hooks.loadCount = (hooks.loadCount || 0) + 1;
   const w = await lib();
   try { await navigator.storage?.persist?.(); } catch { /* best effort */ }
   const worker = new Worker(new URL("./llm-worker.js", import.meta.url), { type: "module" });
   try {
-    return await w.CreateWebWorkerMLCEngine(worker, id, { initProgressCallback: (r) => onProgress?.(r) });
+    const engine = await w.CreateWebWorkerMLCEngine(worker, id, { initProgressCallback: (r) => onProgress?.(r) });
+    watchWorker(worker);
+    return { engine, id, worker };
   } catch (e) {
-    worker.terminate();
+    try { worker.terminate(); } catch { /* ignore */ }
     throw e;
   }
 }
 
-/** Stream an answer. onToken(fullTextSoFar). Returns the full text. */
-export async function streamChat(engine, messages, onToken) {
+function shouldFallbackToF32(id, e) {
+  return id.includes("-q4f16_1-") && /shader-f16|f16 is not supported|Required feature.*shader-f16/i.test(String(e?.message || e));
+}
+
+/** Download (first time) and start the model. Returns {engine, id} of what actually loaded (may be the f32 sibling). */
+export async function loadEngineResolved(id, onProgress) {
+  const load = hooks.loadImpl || (hooks.mock ? mockLoad : realLoad);
+  try {
+    return await load(id, onProgress);
+  } catch (e) {
+    const alt = otherId(id);
+    if (alt && shouldFallbackToF32(id, e)) {
+      onProgress?.({ progress: 0, text: "f16 not supported, trying compatible build…" });
+      return await load(alt, onProgress);
+    }
+    throw e;
+  }
+}
+
+/** Older helper: just the engine. Prefer ensureEngine(). */
+export async function loadEngine(id, onProgress) {
+  const r = await loadEngineResolved(id, onProgress);
+  return r.engine;
+}
+
+/**
+ * Make sure this model is loaded in memory in this session.
+ * Joins an in-flight load of the same id. forceReload tears down a stale/dead engine first.
+ */
+export async function ensureEngine(id, { onProgress, forceReload = false } = {}) {
+  if (!id) throw new Error("No model id");
+  if (!forceReload && isLoaded() && session.id === id) return session.engine;
+  if (session.loading) {
+    try { await session.loading; } catch { /* we'll start a new load if still needed */ }
+    if (!forceReload && isLoaded() && session.id === id) return session.engine;
+  }
+  const work = doLoad(id, onProgress, forceReload);
+  session.loading = work;
+  notify();
+  try {
+    return await work;
+  } finally {
+    if (session.loading === work) {
+      session.loading = null;
+      notify();
+    }
+  }
+}
+
+async function doLoad(wantedId, onProgress, forceReload) {
+  const gen = ++loadGen;
+  if (session.engine && (forceReload || session.suspect || session.id !== wantedId || !session.loaded)) {
+    const prev = session.engine;
+    const prevWorker = session.worker;
+    session.engine = null;
+    session.worker = null;
+    session.loaded = false;
+    session.suspect = false;
+    notify();
+    try { await prev.unload?.(); } catch { /* ignore */ }
+    try { prevWorker?.terminate?.(); } catch { /* ignore */ }
+  }
+  session.loaded = false;
+  session.suspect = false;
+  notify();
+  const result = await loadEngineResolved(wantedId, onProgress);
+  if (gen !== loadGen) {
+    try { await result.engine.unload?.(); } catch { /* ignore */ }
+    try { result.worker?.terminate?.(); } catch { /* ignore */ }
+    throw new Error("cancelled");
+  }
+  session.engine = result.engine;
+  session.worker = result.worker || null;
+  session.id = result.id;
+  session.loaded = true;
+  session.suspect = false;
+  notify();
+  return session.engine;
+}
+
+async function generate(engine, messages, onToken) {
   const stream = await engine.chat.completions.create({
     messages, stream: true, temperature: 0.7, top_p: 0.9, frequency_penalty: 0.3, max_tokens: 320,
   });
@@ -120,12 +360,45 @@ export async function streamChat(engine, messages, onToken) {
   return text;
 }
 
-/** Which message to show for a loading error: a key into i18n ("err.*"). */
-export function errorKey(e) {
-  const msg = String(e?.message || e);
+/**
+ * Stream an answer. Makes sure the engine is loaded first.
+ * If the worker/GPU has died (ModelNotLoadedError and similar), reloads once and retries.
+ */
+export async function streamChat(messages, onToken, { id, onProgress } = {}) {
+  const want = id || session.id;
+  await ensureEngine(want, { onProgress, forceReload: session.suspect && session.id === want });
+  try {
+    return await generate(session.engine, messages, onToken);
+  } catch (e) {
+    if (!isEngineLost(e)) throw e;
+    await ensureEngine(want, { onProgress, forceReload: true });
+    return await generate(session.engine, messages, onToken);
+  }
+}
+
+export function errorKey(e, { modelKey } = {}) {
+  const msg = String(e?.message || e?.name || e);
+  const large = modelKey === "better";
   if (/quota|QuotaExceeded|storage/i.test(msg)) return "err.storage";
-  if (/device (was )?lost|Instance reference|Instance dropped|DeviceLost/i.test(msg)) return "err.devicelost";
-  if (/out of memory|OOM|maxBufferSize|maxStorageBufferBindingSize|allocat/i.test(msg)) return "err.memory";
+  if (/out of memory|OOM|maxBufferSize|maxStorageBufferBindingSize|allocat/i.test(msg)) return large ? "err.memoryLarge" : "err.memory";
+  if (/device (was )?lost|Instance reference|Instance dropped|DeviceLost/i.test(msg)) return large ? "err.memoryLarge" : "err.devicelost";
+  if (/ModelNotLoaded|not loaded before trying to complete/i.test(msg)) return "err.reloadfailed";
   if (/fetch|network|NetworkError/i.test(msg)) return "err.network";
   return "err.other";
 }
+
+export function errorDetail(e) {
+  const name = e?.name && e.name !== "Error" ? `${e.name}: ` : "";
+  const msg = String(e?.message || e);
+  const stack = e?.stack && !String(e.stack).startsWith(msg) ? `\n${e.stack}` : (e?.stack || "");
+  return (name + msg + (stack && !msg.includes(String(e.stack).slice(0, 40)) ? `\n${stack}` : "")).trim().slice(0, 1200);
+}
+
+function exposeTest() {
+  if (typeof window === "undefined" || !hooks.mock) return;
+  window.__friendTest = {
+    simulateWorkerCrash, markSuspect, isLoaded, isLoading, isSuspect, getSession,
+    configureLlm, currentEngineId, ensureEngine, unloadSession,
+  };
+}
+exposeTest();

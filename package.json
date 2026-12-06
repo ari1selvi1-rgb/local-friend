@@ -1,6 +1,6 @@
 {
   "name": "local-friend",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "A private chat friend that runs entirely on your phone (installable web app, on-device AI with WebGPU).",
   "scripts": {
     "vendor": "node scripts/vendor.mjs",

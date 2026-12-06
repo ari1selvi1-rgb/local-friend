@@ -105,7 +105,14 @@ To try it from an iPhone on your network you need HTTPS (Safari only enables Web
 npm test                          # unit tests: crisis detection (FR/EN/DE), storage, prompts, language, offline file list
 npm run smoke                     # headless Chrome as an iPhone (iOS 26 Safari user agent, 393x852): 49 checks, writes docs/*.png
 npm run smoke -- --real-ai        # also downloads the real small model and chats with it (slow, uses a software GPU)
+npm run smoke -- --url https://<user>.github.io/local-friend/   # the same checks against a published copy
+node scripts/upgrade-test.mjs     # installs the OLD releases (0.1.0, 0.1.1) from git, publishes the new files, checks the installed app replaces itself
+node scripts/real-test.mjs        # real model on a real WebGPU device: reply, lost engine, killed worker, reopen (needs a GPU, see below)
 ```
+
+### Which version is on my phone?
+
+The header shows the version and a build id, for example `v0.1.3 · fdedfd`. The app checks for a new version every time it is opened or comes back to the front, and reloads itself once when one is found (never while an answer is being written). If the id in the header is older than the one on GitHub, close the app completely (swipe it away in the app switcher) and open it again.
 
 After changing any file in `css/`, `js/`, `icons/`, `vendor/` or `index.html`, run `npm run precache` so the offline file list in `sw.js` is up to date (a test checks this).
 
@@ -129,6 +136,7 @@ tests/, scripts/                          tests, smoke test, tools
 
 ## Not done / not tested yet
 
+- The real model has never been run end to end by the automated tests: the build machine has no GPU, and the software GPU (SwiftShader) runs out of memory before the first word. `scripts/real-test.mjs` is ready for a machine with a real GPU (Mac or PC with Chrome).
 - Real-iPhone testing. The automated tests use Chrome pretending to be Safari on an iPhone. Behaviour of the real model on a real iPhone (speed, memory, Safari quirks) still has to be checked by hand.
 - Voice input, notifications, sync across devices and desktop-Ollama support are intentionally not included.
 

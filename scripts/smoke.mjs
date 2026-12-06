@@ -22,8 +22,10 @@ const iPhone = {
 let failures = 0;
 const check = (ok, what) => { console.log(`${ok ? "✔" : "✖"} ${what}`); if (!ok) failures++; };
 
-const server = await startServer(0, "127.0.0.1");
-const url = `http://localhost:${server.address().port}/`;
+// --url https://…/ runs the same checks against a published copy instead of a local server
+const urlArg = process.argv.indexOf("--url") > 0 ? process.argv[process.argv.indexOf("--url") + 1] : null;
+const server = urlArg ? null : await startServer(0, "127.0.0.1");
+const url = urlArg || `http://localhost:${server.address().port}/`;
 
 async function newContext(browser, opts = {}) {
   const ctx = await browser.newContext({ ...iPhone, ...opts });
@@ -337,6 +339,6 @@ if (REAL) {
   await browser.close();
 }
 
-server.close();
+server?.close();
 console.log(failures ? `\n${failures} check(s) FAILED` : "\nAll checks passed");
 process.exit(failures ? 1 : 0);

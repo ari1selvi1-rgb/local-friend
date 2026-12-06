@@ -110,9 +110,20 @@ node scripts/upgrade-test.mjs     # installs the OLD releases (0.1.0, 0.1.1) fro
 node scripts/real-test.mjs        # real model on a real WebGPU device: reply, lost engine, killed worker, reopen (needs a GPU, see below)
 ```
 
+### If Safari says "A problem repeatedly occurred"
+
+That means iOS closed the page, almost always because the AI used too much memory. Since 0.1.4 the AI never starts by
+itself when the app opens: it starts when you tap to start it or send a message. If the app was closed while the AI was
+starting or answering, it opens in a safe mode and offers the small model or deleting the AI download.
+
+To reset the app, open **https://ari1selvi1-rgb.github.io/local-friend/?safe=1** in Safari. That rescue page starts nothing, removes the
+app's offline copy and fetches the newest files. Chats and notes are kept unless you choose "Delete everything".
+If even that page does not open: Settings → Safari → Advanced → Website Data → remove `ari1selvi1-rgb.github.io`,
+then open the address again in Safari and add it to the Home Screen again.
+
 ### Which version is on my phone?
 
-The header shows the version and a build id, for example `v0.1.3 · fdedfd`. The app checks for a new version every time it is opened or comes back to the front, and reloads itself once when one is found (never while an answer is being written). If the id in the header is older than the one on GitHub, close the app completely (swipe it away in the app switcher) and open it again.
+The header shows the version and a build id, for example `v0.1.3 · fdedfd`. The app checks for a new version every time it is opened or comes back to the front, and reloads itself at most once per version (never while an answer is being written, never in a loop). If the id in the header is older than the one on GitHub, close the app completely (swipe it away in the app switcher) and open it again.
 
 After changing any file in `css/`, `js/`, `icons/`, `vendor/` or `index.html`, run `npm run precache` so the offline file list in `sw.js` is up to date (a test checks this).
 

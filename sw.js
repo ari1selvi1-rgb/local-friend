@@ -1,7 +1,7 @@
 // Service worker: keeps the app working with no internet, and replaces itself when a new version is published.
 // The file list below is written by `npm run precache` (scripts/precache.mjs). Do not edit it by hand.
 /* PRECACHE-START */
-const VERSION = "fdedfda21cd7";
+const VERSION = "5910f0eb9ac2";
 const PRECACHE = [
   "./",
   "css/app.css",
@@ -11,6 +11,7 @@ const PRECACHE = [
   "icons/icon-maskable-512.png",
   "index.html",
   "js/app.js",
+  "js/boot.js",
   "js/build.js",
   "js/crisis.js",
   "js/i18n.js",
@@ -18,8 +19,10 @@ const PRECACHE = [
   "js/llm-worker.js",
   "js/llm.js",
   "js/prompts.js",
+  "js/safe.js",
   "js/store.js",
   "manifest.webmanifest",
+  "safe.html",
   "vendor/web-llm/index.js"
 ];
 /* PRECACHE-END */
@@ -42,15 +45,9 @@ self.addEventListener("activate", (event) => {
       if (key.startsWith(PREFIX) && key !== APP_CACHE) { await caches.delete(key); replacedOld = true; }
     }
     await self.clients.claim();
-    // An older version of the app may still be open (even one that has no update code of its own).
-    // Reload those windows so they run the new files now instead of at some later visit.
-    // Not awaited on purpose: the reload is answered by this worker's own fetch handler, which cannot run until
-    // this activate step has finished, so waiting for it here would deadlock.
-    if (replacedOld) {
-      for (const client of await self.clients.matchAll({ type: "window", includeUncontrolled: true })) {
-        client.navigate(client.url).catch(() => { /* the page will pick the update up on its next open */ });
-      }
-    }
+    // We do NOT reload open windows from here. The page decides (it reloads at most once per build and never in a
+    // loop); two reloaders at once is how reload ping-pong starts. Old copies pick the update up on their next open.
+    void replacedOld;
   })());
 });
 
@@ -67,10 +64,20 @@ self.addEventListener("fetch", (event) => {
   // Only our own files. The AI model download (Hugging Face) is cached by WebLLM itself.
   if (req.method !== "GET" || url.origin !== location.origin || !url.href.startsWith(scopeUrl.href)) return;
 
+  // Rescue page (and ?safe=1): always from the network when possible, never the cached app.
+  if (req.mode === "navigate" && (url.pathname.endsWith("/safe.html") || /[?&]safe(=|&|$)/.test(url.search))) {
+    event.respondWith((async () => {
+      try { return await fetch(new URL("safe.html", self.registration.scope), { cache: "no-store" }); } catch {
+        return (await caches.match(new URL("safe.html", self.registration.scope).href)) || Response.error();
+      }
+    })());
+    return;
+  }
+
   if (req.mode === "navigate") {
     event.respondWith((async () => {
-      const cache = await caches.open(APP_CACHE);
-      const cached = await cache.match("./index.html") || await cache.match("./");
+      const cache = (await caches.has(APP_CACHE)) ? await caches.open(APP_CACHE) : null; // never re-create a cache the rescue page deleted
+      const cached = cache && (await cache.match("./index.html") || await cache.match("./"));
       if (cached) return cached;
       return fetch(req);
     })());
@@ -79,8 +86,8 @@ self.addEventListener("fetch", (event) => {
 
   event.respondWith((async () => {
     // Only the current version's cache: a file from an older version must never be served.
-    const cache = await caches.open(APP_CACHE);
-    const hit = await cache.match(url.origin + url.pathname, { ignoreSearch: true });
+    const cache = (await caches.has(APP_CACHE)) ? await caches.open(APP_CACHE) : null;
+    const hit = cache && await cache.match(url.origin + url.pathname, { ignoreSearch: true });
     return hit || fetch(req);
   })());
 });

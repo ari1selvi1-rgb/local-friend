@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; connect-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'self'; form-action 'none'">
+  <meta name="color-scheme" content="light dark">
+  <title>Local Friend · Rescue</title>
+  <link rel="stylesheet" href="css/app.css">
+</head>
+<body class="safe-page">
+  <main class="safe-main">
+    <h1 id="t">Local Friend: rescue page</h1>
+    <p id="intro">This page starts no AI and no offline copy. It has just removed the app's saved offline copy so the newest version loads next time. Your chats and notes are kept.</p>
+    <ul id="log" class="safe-log"></ul>
+    <p><button type="button" id="delModel">Also delete the downloaded AI (about 300 MB to 900 MB)</button></p>
+    <p><button type="button" id="delAll">Delete everything (chats, notes and AI)</button></p>
+    <p><a id="open" class="primary" href="./">Open Local Friend</a></p>
+    <p class="ver" id="ver"></p>
+  </main>
+  <script type="module" src="js/safe.js"></script>
+</body>
+</html>

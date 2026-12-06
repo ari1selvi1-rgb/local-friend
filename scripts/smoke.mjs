@@ -106,10 +106,10 @@ async function say(page, text, expectBubbles) {
   // Reopen with the model already cached: the pill must say Loading, not Ready, until this session has loaded it.
   await page.reload();
   await ready(page);
+  await page.waitForTimeout(1500);
   const st = await page.textContent("#status");
-  check(/Loading/.test(st) && !/Test mode|🟢/.test(st), `reopen with cached model: pill is Loading, not Ready (${st.trim()})`);
-  await page.waitForFunction(() => /Test mode/.test(document.querySelector("#status").textContent), null, { timeout: 15000 });
-  check(await page.evaluate(() => window.__friendTest.isLoaded()), "reopen: engine is loaded in this session before Ready");
+  check(/starts when you send/.test(st) && !/Test mode|🟢|Loading/.test(st), `reopen with the AI downloaded: nothing is loaded at launch (${st.trim()})`);
+  check(!(await page.evaluate(() => window.__friendTest.isLoaded() || window.__friendTest.isLoading())), "reopen: the AI is neither loaded nor loading until you send or tap");
 
   await say(page, "I had a really bad day and I always mess everything up", 1);
   let p = await lastPrompt(page);
@@ -241,7 +241,7 @@ async function say(page, text, expectBubbles) {
   check(await noSideScroll(page), "no sideways scrolling on iPhone width");
 
   await tab(page, "settings");
-  await page.waitForFunction(() => /Test mode/.test(document.querySelector("#status").textContent), null, { timeout: 15000 });
+  await page.waitForFunction(() => /Test mode|starts when you send/.test(document.querySelector("#status").textContent), null, { timeout: 15000 });
   await shot(page, "09-settings.png");
   await page.click("#delChats");
   await page.waitForFunction(() => /Deleted/.test(document.querySelector("#delMsg").textContent));
@@ -285,6 +285,49 @@ async function say(page, text, expectBubbles) {
   check(await page.isVisible(".crisis a[href='tel:147']"), "…with the 147 call link");
   await page.waitForFunction(() => !document.querySelector("#stop:not(.hidden)"), null, { timeout: 20000 });
   check((await page.locator(".bubble.err").count()) === 0, "…and the frozen message still ends without an error bubble");
+  await browser.close();
+}
+
+// ---------- 2c. Crash safety: crash note → safe mode; ?safe=1 rescue page ----------
+{
+  const browser = await chromium.launch({ executablePath: CHROME });
+  const { page } = await newContext(browser);
+  await page.goto(`${url}?mock-ai`);
+  await ready(page);
+  await accept(page);
+  await page.click("#emptyGet");
+  await page.waitForFunction(() => /Test mode/.test(document.querySelector("#status").textContent), null, { timeout: 15000 });
+  // Pretend iOS killed the page while the AI was loading: the note written before loading is still there.
+  // A real kill sends no pagehide, so re-write the note after the app's own pagehide handler has cleared it.
+  await page.evaluate(() => {
+    const note = JSON.stringify({ id: "Qwen2.5-1.5B-Instruct-q4f16_1-MLC", phase: "load", t: Date.now() });
+    localStorage.setItem("friend-ai-busy", note);
+    window.addEventListener("pagehide", () => localStorage.setItem("friend-ai-busy", note));
+  });
+  await page.goto(`${url}?mock-ai`);
+  await ready(page);
+  check(await page.isVisible("#safeBox"), "after a crash while the AI was loading, the app opens in safe mode");
+  check(/ran out of memory/.test(await page.textContent("#safeBox")), "safe mode explains what happened");
+  check(!(await page.evaluate(() => window.__friendTest.isLoaded() || window.__friendTest.isLoading())), "safe mode: the AI is not started");
+  check(await page.evaluate(() => localStorage.getItem("friend-ai-busy") === null), "the crash note is cleared, so the next open is normal");
+  await shot(page, "12-safe-mode.png");
+  await page.click("#safeRetry");
+  await page.waitForFunction(() => /Test mode/.test(document.querySelector("#status").textContent), null, { timeout: 15000 });
+  check(await page.evaluate(() => window.__friendTest.currentEngineId()?.includes("0.5B")), "“Try again” uses the small model");
+  check(await page.evaluate(() => localStorage.getItem("friend-ai-busy") === null), "after a successful load no crash note is left");
+
+  // ?safe=1: the rescue page, which removes the offline copy and starts nothing
+  const swBefore = await page.evaluate(async () => (await navigator.serviceWorker.getRegistrations()).length);
+  await page.goto(`${url}?safe=1`);
+  await page.waitForSelector("body[data-done='1']", { timeout: 20000 });
+  check(/rescue|secours|Notfall/i.test(await page.textContent("h1")), `?safe=1 opens the rescue page (${page.url().replace(url, "/")})`);
+  const after = await page.evaluate(async () => ({ regs: (await navigator.serviceWorker.getRegistrations()).length, caches: (await caches.keys()).filter((k) => k.startsWith("local-friend-app-")).length }));
+  check(swBefore >= 1 && after.regs === 0 && after.caches === 0, `rescue page removed the service worker and the app's offline copy (${swBefore} → ${after.regs}, caches ${after.caches})`);
+  check(!(await page.evaluate(() => typeof window.__friendTest !== "undefined")), "rescue page runs none of the app or AI code");
+  await shot(page, "13-rescue-page.png");
+  await page.click("#open");
+  await ready(page);
+  check((await page.textContent("#ver")).startsWith("v"), "“Open Local Friend” from the rescue page opens the app normally");
   await browser.close();
 }
 

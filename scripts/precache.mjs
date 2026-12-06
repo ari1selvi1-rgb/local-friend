@@ -15,7 +15,7 @@ const rel = (p) => relative(root, p).split(sep).join("/");
 const skip = (r) => /(^|\/)(LICENSE|README)/i.test(r) || r.endsWith(".map");
 
 if (!existsSync(join(root, "js/build.js"))) writeFileSync(join(root, "js/build.js"), 'export const BUILD = "x";\n');
-const files = ["index.html", "manifest.webmanifest", ...["css", "js", "icons", "vendor"].flatMap((d) => walk(join(root, d)).map(rel))]
+const files = ["index.html", "safe.html", "manifest.webmanifest", ...["css", "js", "icons", "vendor"].flatMap((d) => walk(join(root, d)).map(rel))]
   .filter((r) => !skip(r)).sort();
 // The build id is the hash of every app file except js/build.js itself (which only holds the id).
 // The same id is the service worker's cache version, so the page and the worker can check they match.

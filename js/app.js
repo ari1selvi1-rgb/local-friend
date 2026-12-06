@@ -7,7 +7,7 @@ import * as store from "./store.js";
 import * as llm from "./llm.js";
 import { BUILD } from "./build.js";
 
-export const APP_VERSION = "0.1.3";
+export const APP_VERSION = "0.1.4";
 const $ = (id) => document.getElementById(id);
 const base = new URL("..", import.meta.url); // the app folder, works under any path (GitHub Pages)
 
@@ -338,7 +338,10 @@ function renderModels() {
     else if (cached) main.textContent = t("model.use");
     else main.textContent = t("model.download", { mb: fmtMB(m.downloadMB) });
     main.disabled = main.disabled || state.loading;
-    main.onclick = () => startModel(key);
+    main.onclick = () => {
+      if (key === "better" && isIOS() && !confirm(t("model.iphoneWarn"))) return;
+      startModel(key);
+    };
     bar.append(main);
     if (cached) {
       const rm = el("button", "", t("model.delete"));
@@ -440,14 +443,26 @@ function askController() {
     c.postMessage({ type: "version" }, [ch.port2]);
   });
 }
+// Automatic reloads are rationed so they can never loop: at most ONE automatic reload while running a given build,
+// and never more than 2 in 10 minutes whatever happens. Stored in localStorage so it survives the reload itself.
+const RELOADS = "friend-auto-reloads";
+function readReloads() {
+  try { return JSON.parse(localStorage.getItem(RELOADS) || "[]").filter((r) => Date.now() - r.t < 24 * 3600 * 1000); } catch { return []; }
+}
+function mayAutoReload() {
+  const list = readReloads();
+  if (list.some((r) => r.from === BUILD)) return false;
+  if (list.filter((r) => Date.now() - r.t < 10 * 60 * 1000).length >= 2) return false;
+  return true;
+}
 function reloadForUpdate() {
   if (state.busy) { state.reloadWhenIdle = true; return; } // never cut an answer in half
+  if (!mayAutoReload()) return;
+  try { localStorage.setItem(RELOADS, JSON.stringify([...readReloads(), { from: BUILD, t: Date.now() }])); } catch { return; } // no storage = no way to guard = no auto reload
   location.reload();
 }
 async function hardReset() {
-  const tried = Number(sessionStorage.getItem("friend-hard-reset") || 0);
-  if (tried >= 1) return;
-  sessionStorage.setItem("friend-hard-reset", String(tried + 1));
+  if (!mayAutoReload()) return;
   try { for (const r of await navigator.serviceWorker.getRegistrations()) await r.unregister(); } catch { /* ignore */ }
   try { for (const k of await caches.keys()) if (k.startsWith("local-friend-app-")) await caches.delete(k); } catch { /* ignore */ }
   reloadForUpdate();
@@ -516,34 +531,54 @@ async function init() {
       }
     }
   }
+  // The AI is never started at launch: only when you tap to start it or send a message. Loading it at launch
+  // is what turned an out-of-memory kill into a crash loop on iPhone ("A problem repeatedly occurred").
+  const crashed = llm.lastRunCrashed();
+  if (crashed) showSafeMode(crashed);
   renderGpu(); renderModels(); updateStatus(); renderEmpty();
-  const shouldAutoLoad = state.gpu.ok && isCached();
-  if (shouldAutoLoad) startModel(state.modelKey); // sets Loading before we reveal the UI
   document.body.dataset.ready = "1";
   updateStatus(); renderEmpty();
   watchLifecycle();
+}
+
+// ---------- safe mode after a crash ----------
+function showSafeMode(crashed) {
+  llm.clearCrash(); // shown once; the next open is normal (the AI still waits for you)
+  if (crashed.id && /1\.5B/.test(crashed.id)) { state.modelKey = "small"; store.setSetting("model", "small").catch(() => {}); }
+  $("safeTitle").textContent = t("safe.title");
+  $("safeText").textContent = t("safe.text");
+  $("safeRetry").textContent = t("safe.retry");
+  $("safeDelete").textContent = t("safe.delete");
+  $("safeRescue").textContent = t("safe.rescue");
+  $("safeBox").classList.remove("hidden");
+  document.body.dataset.safe = "1";
+  $("safeRetry").onclick = () => { $("safeBox").classList.add("hidden"); startModel("small"); };
+  $("safeDelete").onclick = async () => {
+    $("safeDelete").disabled = true;
+    for (const key of Object.keys(llm.MODELS)) {
+      for (const f16 of [true, false]) {
+        const mid = llm.modelId(key, f16);
+        try { await llm.deleteDownloaded(mid); } catch { /* not there */ }
+        state.downloaded[mid] = false;
+      }
+    }
+    setMsg($("safeMsg"), t("safe.deleted"), "ok");
+    $("safeRetry").classList.add("hidden");
+    renderModels(); updateStatus(); renderEmpty();
+  };
 }
 
 function watchLifecycle() {
   let hiddenAt = 0;
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) hiddenAt = Date.now();
-    else {
-      if (hiddenAt && Date.now() - hiddenAt > 3000) llm.markSuspect();
-      maybeReloadInBackground();
-    }
+    // Coming back: the engine may be gone. It is reloaded when you next send, not now (no memory spike on resume).
+    else if (hiddenAt && Date.now() - hiddenAt > 3000) llm.markSuspect();
   });
-  window.addEventListener("pagehide", () => llm.markSuspect());
+  // A normal close or navigation is not a crash: remove the crash note.
+  window.addEventListener("pagehide", () => { llm.markSuspect(); llm.clearCrash(); });
   window.addEventListener("freeze", () => llm.markSuspect());
-  window.addEventListener("pageshow", (e) => {
-    if (e.persisted) { llm.markSuspect(); maybeReloadInBackground(); }
-  });
-}
-
-async function maybeReloadInBackground() {
-  if (llm.isLoaded() && !llm.isSuspect()) return;
-  if (!state.gpu?.ok || !isCached()) return;
-  startModel(state.modelKey, { forceReload: llm.isSuspect() || !!state.engine });
+  window.addEventListener("pageshow", (e) => { if (e.persisted) llm.markSuspect(); });
 }
 
 init();

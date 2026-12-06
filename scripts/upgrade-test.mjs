@@ -48,7 +48,7 @@ function checkout(commit, name) {
 function currentTree(name) {
   const dir = join(TMP, name);
   mkdirSync(dir, { recursive: true });
-  for (const f of ["index.html", "manifest.webmanifest", "sw.js", "css", "js", "icons", "vendor", "scripts", "package.json"]) cpSync(join(repo, f), join(dir, f), { recursive: true });
+  for (const f of ["index.html", "safe.html", "manifest.webmanifest", "sw.js", "css", "js", "icons", "vendor", "scripts", "package.json"]) cpSync(join(repo, f), join(dir, f), { recursive: true });
   return dir;
 }
 const buildOf = (dir) => /BUILD = "([^"]+)"/.exec(readFileSync(join(dir, "js/build.js"), "utf8"))?.[1];
@@ -89,21 +89,46 @@ const NEW = currentTree("new");
 const newBuild = buildOf(NEW), newVer = appVersionOf(NEW);
 say(`Current tree: v${newVer} build ${newBuild}`);
 
-// A and B: older released builds, one reopen of the app
-for (const [commit, label] of [["b57dec6", "0.1.0 (first release)"], ["4805722", "0.1.1 (first fix)"]]) {
+// A, B, D: older released builds. Count every page load so a reload loop cannot hide.
+for (const [commit, label, maxOpens] of [["b57dec6", "0.1.0", 2], ["4805722", "0.1.1", 2], ["2fa9ae2", "0.1.3", 1]]) {
   const old = checkout(commit, `old-${commit}`);
   const { ctx, page } = await openInstalled(old, `Installed ${label} → current`);
   say(`Before: header = ${await versionText(page)}; app version in code = ${appVersionOf(old)}`);
   await page.screenshot({ path: join(OUT, `upgrade-${commit}-before.png`), timeout: 20000 }).catch((e) => say(`(screenshot skipped: ${e.message.split("\n")[0]})`));
+  let loads = 0;
+  page.on("load", () => { loads += 1; });
   siteRoot = NEW; // the new version is published
-  await page.reload({ waitUntil: "domcontentloaded" }); // the user reopens the app ONCE
-  const took = await waitVersion(page, newBuild.slice(0, 6));
-  check(took >= 0, `${label}: after ONE reopen the app updated itself to v${newVer} (${await versionText(page)}${took >= 0 ? `, ${took} ms` : ""})`);
+  let opens = 0, took = -1;
+  while (opens < maxOpens && took < 0) {
+    opens += 1;
+    await page.reload({ waitUntil: "domcontentloaded" }).catch(() => {}); // the user opens the app
+    took = await waitVersion(page, newBuild.slice(0, 6), 15000);
+  }
+  check(took >= 0, `${label}: updated itself to v${newVer} after ${opens} open(s) by the user (${await versionText(page)})`);
+  loads = 0;
+  await page.waitForTimeout(20000); // then leave it alone: nothing may reload any more
+  check(loads === 0, `${label}: no further reloads in the 20 s after updating (counted ${loads})`);
   const swBuild = await page.evaluate(async () => { const c = navigator.serviceWorker.controller; if (!c) return null; return new Promise((res) => { const ch = new MessageChannel(); ch.port1.onmessage = (e) => res(e.data?.version); c.postMessage({ type: "version" }, [ch.port2]); setTimeout(() => res(null), 2000); }); });
   check(swBuild === newBuild, `${label}: the service worker running is the new one (${swBuild})`);
   const caches = await page.evaluate(() => caches.keys());
   check(caches.length === 1 && caches[0].endsWith(newBuild), `${label}: old caches are gone (${caches.join(", ")})`);
   await page.screenshot({ path: join(OUT, `upgrade-${commit}-after.png`), timeout: 20000 }).catch((e) => say(`(screenshot skipped: ${e.message.split("\n")[0]})`));
+  await ctx.close();
+}
+
+// E: a broken deploy (the server's sw.js never matches the app files): the app must NOT reload in a loop.
+{
+  const cur = currentTree("loop");
+  const { ctx, page } = await openInstalled(cur, "Broken deploy: server sw.js always newer than the app files");
+  let loads = 0;
+  page.on("load", () => { loads += 1; });
+  await ctx.route("**/sw.js", async (route) => {
+    const body = readFileSync(join(cur, "sw.js"), "utf8").replace(/const VERSION = "[^"]+"/, `const VERSION = "ffff${Date.now().toString(16).slice(-8)}"`);
+    route.fulfill({ status: 200, contentType: "text/javascript", body, headers: { "cache-control": "no-store" } });
+  });
+  for (let i = 0; i < 4; i++) { await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange"))).catch(() => {}); await page.waitForTimeout(9000); }
+  check(loads <= 1, `broken deploy: at most one automatic reload in 36 s of update checks (counted ${loads})`);
+  check(await page.evaluate(() => !!document.querySelector("#ver")).catch(() => false), "…and the app is still usable");
   await ctx.close();
 }
 

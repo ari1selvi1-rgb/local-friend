@@ -19,6 +19,7 @@
   <link rel="icon" href="icons/icon-192.png" type="image/png">
   <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
   <link rel="stylesheet" href="css/app.css">
+  <script src="js/boot.js"></script>
   <script type="module" src="js/app.js"></script>
 </head>
 <body>
@@ -60,6 +61,16 @@
           <div id="emptyLoad" class="hidden"><progress id="emptyBar" max="1" value="0"></progress><div id="emptyText" class="hint"></div></div>
           <p id="emptyNoGpu" class="msg bad hidden" data-i18n-html="empty.nogpu"></p>
         </div>
+      </div>
+      <div id="safeBox" class="safe-box hidden" role="alert">
+        <strong id="safeTitle"></strong>
+        <p id="safeText"></p>
+        <div class="safe-actions">
+          <button type="button" id="safeRetry" class="primary"></button>
+          <button type="button" id="safeDelete"></button>
+          <a id="safeRescue" href="safe.html"></a>
+        </div>
+        <p id="safeMsg" class="msg"></p>
       </div>
       <div id="chatHint" class="hint-bar hidden"></div>
       <form id="composer" class="composer" autocomplete="off">

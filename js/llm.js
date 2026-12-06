@@ -49,6 +49,16 @@ function withLock(fn) {
 }
 const note = (what) => { try { hooks.log?.push(what); } catch { /* test only */ } };
 
+// ---- crash breadcrumb ----
+// iOS kills the whole page (no error, no event) when the AI uses too much memory. We write a note before loading or
+// answering and remove it after; if the app starts and the note is still there, the last attempt crashed.
+const CRUMB = "friend-ai-busy";
+function crumbSet(id, phase) { try { localStorage.setItem(CRUMB, JSON.stringify({ id, phase, t: Date.now() })); } catch { /* no storage */ } }
+export function clearCrash() { try { localStorage.removeItem(CRUMB); } catch { /* no storage */ } }
+export function lastRunCrashed() {
+  try { const v = localStorage.getItem(CRUMB); return v ? JSON.parse(v) : null; } catch { return null; }
+}
+
 export const isMock = () => hooks.mock;
 export function configureLlm(opts = {}) {
   if (opts.reset) resetSession();
@@ -331,7 +341,9 @@ async function realLoad(id, onProgress) {
   const workerName = `friend-${Date.now()}-${++workerCount}`;
   const worker = new Worker(new URL("./llm-worker.js", import.meta.url), { type: "module", name: workerName });
   try {
-    const engine = await w.CreateWebWorkerMLCEngine(worker, id, { initProgressCallback: (r) => onProgress?.(r) });
+    // Keep GPU memory small: 4k context (the model allows 32k, which would reserve far more memory) and small prefill steps.
+    const engine = await w.CreateWebWorkerMLCEngine(worker, id, { initProgressCallback: (r) => onProgress?.(r) },
+      { context_window_size: 4096, prefill_chunk_size: 512 });
     watchWorker(worker);
     return { engine, id, worker, workerName };
   } catch (e) {
@@ -409,7 +421,13 @@ async function doLoad(wantedId, onProgress, forceReload) {
   session.loaded = false;
   session.suspect = false;
   notify();
-  const result = await loadEngineResolved(wantedId, onProgress);
+  crumbSet(wantedId, "load");
+  let result;
+  try {
+    result = await loadEngineResolved(wantedId, onProgress);
+  } finally {
+    clearCrash(); // reached = the page survived the load (success or a normal error)
+  }
   if (gen !== loadGen) {
     await quietly(result.engine.unload?.());
     try { result.worker?.terminate?.(); } catch { /* ignore */ }
@@ -449,6 +467,7 @@ export function streamChat(messages, onToken, { id, onProgress } = {}) {
   return withLock(async () => {
     const want = id || session.id;
     await ensureEngineNow(want, { onProgress, forceReload: session.suspect && session.id === want });
+    crumbSet(want, "answer");
     try {
       return await generate(session.engine, messages, onToken);
     } catch (e) {
@@ -458,7 +477,10 @@ export function streamChat(messages, onToken, { id, onProgress } = {}) {
       session.suspect = true;
       session.loaded = false;
       await ensureEngineNow(want, { onProgress, forceReload: true });
+      crumbSet(want, "answer");
       return await generate(session.engine, messages, onToken);
+    } finally {
+      clearCrash();
     }
   });
 }

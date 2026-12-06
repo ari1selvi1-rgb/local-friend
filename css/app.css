@@ -143,3 +143,12 @@ progress { width: 100%; height: 10px; }
 
 .title { display: flex; flex-direction: column; line-height: 1.15; min-width: 0; }
 .ver { font-size: 10.5px; color: var(--muted); letter-spacing: .02em; font-variant-numeric: tabular-nums; }
+
+/* safe mode after a crash, and the rescue page */
+.safe-box { margin: 10px 12px; padding: 12px 14px; border-radius: 14px; background: var(--card, #fff4e5); border: 1px solid #f0b35b; }
+.safe-box p { margin: 6px 0; }
+.safe-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 8px; }
+.safe-page { overflow: auto; }
+.safe-main { max-width: 560px; margin: 0 auto; padding: max(24px, env(safe-area-inset-top)) 18px 40px; line-height: 1.45; }
+.safe-main a.primary { display: inline-block; padding: 12px 18px; border-radius: 12px; text-decoration: none; }
+.safe-log { padding-left: 0; list-style: none; }

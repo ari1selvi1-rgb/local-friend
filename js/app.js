@@ -1,13 +1,15 @@
 // Local Friend. Everything runs on the device: no account, no server, no tracking.
 import { detectCrisis, wantsRomance, unsafeReply, primaryKind, resourcesFor, RESOURCES } from "./crisis.js";
-import { buildMessages } from "./prompts.js";
+import { buildMessages, cleanReply, isRepeat, exampleReplies, generationParams } from "./prompts.js";
+import { suggestNote } from "./memory.js";
+import * as tools from "./tools.js";
 import { detectLanguage } from "./lang.js";
 import { t, setLang, getLang, browserLang, applyI18n, LANGS } from "./i18n.js";
 import * as store from "./store.js";
 import * as llm from "./llm.js";
 import { BUILD } from "./build.js";
 
-export const APP_VERSION = "0.1.4";
+export const APP_VERSION = "0.2.0";
 const $ = (id) => document.getElementById(id);
 const base = new URL("..", import.meta.url); // the app folder, works under any path (GitHub Pages)
 
@@ -15,6 +17,7 @@ const state = {
   gpu: null, f16: true, modelKey: "small", engine: null, engineId: null, loading: false,
   downloaded: {}, chat: store.newChat(), notes: [], busy: false,
   langPref: "auto", convLang: null, progress: null, pendingBubble: null, swBuild: null, reloadWhenIdle: false,
+  moods: [], journal: [], suggest: true, stopRequested: false, editingNote: null,
 };
 
 // ---------- helpers ----------
@@ -50,7 +53,7 @@ function applyLanguage() {
   $("langSelect").value = state.langPref;
   document.querySelectorAll("[data-setlang]").forEach((b) => b.classList.toggle("on", b.dataset.setlang === getLang()));
   showVersion();
-  renderHelp(); renderModels(); renderNotes(); renderChat(); updateStatus(); renderEmpty(); renderGpu();
+  renderHelp(); renderModels(); renderNotes(); renderChat(); updateStatus(); renderEmpty(); renderGpu(); renderTools();
   if (!$("sheet").classList.contains("hidden")) renderHistory();
 }
 $("langSelect").onchange = async (e) => { state.langPref = e.target.value; state.convLang = null; await store.setSetting("lang", state.langPref); applyLanguage(); };
@@ -66,6 +69,7 @@ function showVersion() {
 
 // ---------- tabs ----------
 function showTab(name) {
+  if (name !== "tools") stopBreathing();
   document.querySelectorAll(".tab").forEach((b) => b.classList.toggle("active", b.dataset.tab === name));
   document.querySelectorAll(".panel").forEach((p) => p.classList.toggle("hidden", p.id !== `tab-${name}`));
   if (name === "chat") scrollDown();
@@ -92,6 +96,12 @@ function resourceNode(key, lang) {
 function renderHelp() {
   const list = $("helpList");
   list.replaceChildren(...["147", "143", "144", "117", "112"].map((k) => resourceNode(k, getLang())));
+  // Outside Switzerland: a directory of free helplines, and 112 across Europe.
+  const intl = $("helpIntl");
+  const a = el("a", "alt", "🌐 findahelpline.com");
+  a.href = "https://findahelpline.com"; a.target = "_blank"; a.rel = "noopener noreferrer";
+  const ra = el("div", "ra"); ra.append(a);
+  intl.replaceChildren(el("div", "rt", t("res.intl")), el("div", "rd", t("res.intl.d")), ra);
 }
 
 function crisisCard(msg) {
@@ -116,7 +126,13 @@ function renderChat() {
   c.replaceChildren(empty);
   const msgs = state.chat.messages;
   empty.classList.toggle("hidden", msgs.length > 0);
-  for (const m of msgs) c.append(m.role === "card" ? crisisCard(m) : bubble(m.role, m.text, !!m.error));
+  for (const m of msgs) {
+    if (m.role === "card") { c.append(crisisCard(m)); continue; }
+    const b = bubble(m.role, m.text, !!m.error);
+    if (m.stopped) b.append(el("span", "stopped", t("chat.stopped")));
+    c.append(b);
+    if (m.role === "user" && m.suggest && m.suggestState !== "no") c.append(suggestRow(m));
+  }
   if (state.pendingBubble) c.append(state.pendingBubble); // an answer that is still being written
   scrollDown();
 }
@@ -145,7 +161,26 @@ function crisisRecent() {
 async function persist() {
   const c = state.chat;
   if (!c.title) c.title = store.titleFrom(c.messages.find((m) => m.role === "user")?.text || "");
-  try { await store.saveChat(c); } catch { /* storage full: the chat still works for now */ }
+  try { await store.saveChat(c); await store.setSetting("lastChat", c.id); } catch { /* storage full: the chat still works for now */ }
+}
+
+// "Remember this about you?" under a message: only saved when the user taps Save.
+function suggestRow(m) {
+  const box = el("div", `suggest${m.suggestState === "saved" ? " done" : ""}`);
+  if (m.suggestState === "saved") { box.textContent = `${t("mem.saved")}`; return box; }
+  box.append(document.createTextNode(`💡 ${t("mem.suggest")} `), el("q", "", m.suggest));
+  const row = el("div", "row-wrap");
+  const yes = el("button", "chip", t("mem.save")); yes.type = "button"; yes.dataset.act = "save";
+  const no = el("button", "chip", t("mem.no")); no.type = "button"; no.dataset.act = "no";
+  yes.onclick = async () => {
+    await store.addNote(m.suggest);
+    state.notes = await store.listNotes();
+    m.suggestState = "saved"; renderNotes(); renderChat(); await persist();
+  };
+  no.onclick = async () => { m.suggestState = "no"; renderChat(); await persist(); };
+  row.append(yes, no);
+  box.append(row);
+  return box;
 }
 
 function setBusy(on) {
@@ -194,28 +229,63 @@ async function send(raw) {
     return;
   }
   showHint("");
-  chat.messages.push({ role: "user", text, ts: Date.now() });
+  const userMsg = { role: "user", text, ts: Date.now() };
+  if (state.suggest) { const sug = suggestNote(text, state.notes); if (sug) userMsg.suggest = sug; }
+  chat.messages.push(userMsg);
   $("input").value = ""; autosize();
   renderChat(); renderEmpty();
-  const out = bubble("ai", "…");
+  const out = bubble("ai", "");
+  out.append(typingDots());
   state.pendingBubble = out;
   $("chat").append(out); scrollDown();
   setBusy(true);
+  state.stopRequested = false;
+  // Show the words as they come, at most once per frame (smooth on a phone, no layout storm).
+  let shown = ""; let frame = 0;
+  const onToken = (s) => {
+    shown = s;
+    if (frame) return;
+    frame = requestAnimationFrame(() => {
+      frame = 0;
+      showHint("");
+      out.classList.add("streaming");
+      out.textContent = cleanReply(shown, { final: false }) || shown;
+      scrollDown();
+    });
+  };
   try {
     const history = chat.messages.filter((m) => (m.role === "user" || m.role === "assistant") && !m.error);
-    const messages = buildMessages({ history, lang, notes: state.notes, crisis: crisisRecent() });
+    const mood = latestMood();
+    const args = { history, lang, notes: state.notes, crisis: crisisRecent(), mood };
     const id = state.engineId || await llm.resolveModelId(state.modelKey, state.f16);
     if (!llm.isLoaded() || llm.isSuspect() || llm.isLoading()) showHint(t("status.loading"));
     const onProgress = (r) => { setProgress(r.progress ?? 0, r.text || ""); updateStatus(); };
-    let full = await llm.streamChat(messages, (s) => { showHint(""); out.textContent = s; scrollDown(); }, { id, onProgress });
+    let full = cleanReply(await llm.streamChat(buildMessages(args), onToken, { id, onProgress }));
+    // Small models copy their earlier answers. A copy is thrown away and written again once, a bit more freely.
+    const earlier = [...history.filter((m) => m.role === "assistant").map((m) => m.text), ...exampleReplies(lang)];
+    if (!state.stopRequested && full && isRepeat(full, earlier)) {
+      out.classList.remove("streaming");
+      out.replaceChildren(typingDots());
+      const again = cleanReply(await llm.streamChat(buildMessages({ ...args, retry: true }), onToken, { id, onProgress, gen: generationParams({ retry: true }) }));
+      if (again && (!isRepeat(again, earlier) || state.stopRequested)) full = again;
+    }
+    if (frame) { cancelAnimationFrame(frame); frame = 0; }
     showHint("");
-    full = full.trim();
-    if (!full) full = "…";
-    if (unsafeReply(full)) full = t("chat.unsafe", {}, lang);
-    out.textContent = full;
-    chat.messages.push({ role: "assistant", text: full, ts: Date.now() });
+    out.classList.remove("streaming");
+    const stopped = state.stopRequested;
+    if (!full && stopped) {
+      out.remove(); // stopped before the first word: nothing to keep
+    } else {
+      if (!full) full = "…";
+      if (unsafeReply(full)) full = t("chat.unsafe", {}, lang);
+      out.textContent = full;
+      const msg = { role: "assistant", text: full, ts: Date.now() };
+      if (stopped) { msg.stopped = true; out.append(el("span", "stopped", t("chat.stopped"))); }
+      chat.messages.push(msg);
+    }
     await persist();
   } catch (e) {
+    if (frame) { cancelAnimationFrame(frame); frame = 0; }
     const { friendly, detail } = describeError(e);
     out.className = "bubble err";
     out.replaceChildren(document.createTextNode(friendly));
@@ -224,21 +294,33 @@ async function send(raw) {
     await persist();
   } finally {
     state.pendingBubble = null;
+    state.stopRequested = false;
     setBusy(false);
     scrollDown();
     if (state.reloadWhenIdle) location.reload();
   }
 }
+function typingDots() {
+  const d = el("span", "typing");
+  d.setAttribute("role", "status");
+  d.setAttribute("aria-label", t("chat.typing"));
+  d.append(el("i"), el("i"), el("i"));
+  return d;
+}
+function latestMood() { return state.moods[0] || null; }
 
 $("composer").onsubmit = (e) => { e.preventDefault(); send($("input").value); };
-$("stop").onclick = () => { try { state.engine?.interruptGenerate(); } catch { /* ignore */ } };
+$("stop").onclick = () => { state.stopRequested = true; llm.interrupt(); try { state.engine?.interruptGenerate(); } catch { /* ignore */ } };
 function autosize() { const i = $("input"); i.style.height = "auto"; i.style.height = `${Math.min(i.scrollHeight, 120)}px`; }
 $("input").addEventListener("input", autosize);
 $("input").addEventListener("keydown", (e) => {
   if (e.key === "Enter" && !e.shiftKey && matchMedia("(pointer: fine)").matches) { e.preventDefault(); send($("input").value); }
 });
 
-$("newChat").onclick = () => { if (state.busy) return; state.chat = store.newChat(); state.convLang = null; showHint(""); renderChat(); renderEmpty(); };
+$("newChat").onclick = () => { if (state.busy) return; state.chat = store.newChat(); state.convLang = null; showHint(""); store.setSetting("lastChat", null).catch(() => {}); renderChat(); renderEmpty(); };
+// Conversation starters on the empty chat. The text goes in the box first, so it is never lost.
+document.querySelectorAll("[data-start]").forEach((b) => (b.onclick = () => { $("input").value = t(b.dataset.start); autosize(); send($("input").value); }));
+$("startCalm").onclick = () => { showTab("tools"); openTool("breathe"); };
 
 // ---------- history ----------
 async function renderHistory() {
@@ -274,16 +356,34 @@ function renderNotes() {
   const ul = $("notes");
   ul.replaceChildren();
   $("notesDeleteAll").classList.toggle("hidden", !state.notes.length);
+  $("suggestToggle").checked = state.suggest;
   if (!state.notes.length) { const li = el("li"); li.append(el("span", "t", t("me.empty"))); ul.append(li); return; }
   for (const n of state.notes) {
     const li = el("li");
+    if (state.editingNote === n.id) {
+      const form = el("form", "row note-edit");
+      const input = el("input"); input.type = "text"; input.maxLength = 300; input.value = n.text; input.setAttribute("aria-label", t("me.edit"));
+      const save = el("button", "primary small", t("me.save")); save.type = "submit";
+      const cancel = el("button", "chip", t("me.cancel")); cancel.type = "button";
+      form.onsubmit = async (e) => { e.preventDefault(); await store.updateNote(n.id, input.value); state.editingNote = null; state.notes = await store.listNotes(); renderNotes(); };
+      cancel.onclick = () => { state.editingNote = null; renderNotes(); };
+      form.append(input, save, cancel);
+      li.append(form);
+      ul.append(li);
+      setTimeout(() => input.focus(), 0);
+      continue;
+    }
+    const edit = el("button", "edit", t("me.edit"));
+    edit.type = "button";
+    edit.onclick = () => { state.editingNote = n.id; renderNotes(); };
     const del = el("button", "del", t("me.delete"));
     del.type = "button";
     del.onclick = async () => { await store.deleteNote(n.id); state.notes = await store.listNotes(); renderNotes(); };
-    li.append(el("span", "t", n.text), del);
+    li.append(el("span", "t", n.text), edit, del);
     ul.append(li);
   }
 }
+$("suggestToggle").onchange = async (e) => { state.suggest = e.target.checked; await store.setSetting("suggestNotes", state.suggest); };
 $("noteForm").onsubmit = async (e) => {
   e.preventDefault();
   const added = await store.addNote($("noteInput").value);
@@ -412,6 +512,8 @@ $("delAll").onclick = async () => {
   setMsg($("delMsg"), "");
   await store.wipeEverything();
   state.chat = store.newChat(); state.notes = []; state.convLang = null; state.langPref = "auto";
+  state.moods = []; state.journal = []; state.suggest = true;
+  setTheme("auto");
   renderNotes(); applyLanguage(); setMsg($("delMsg"), t("set.deleted"), "ok");
 };
 
@@ -508,6 +610,13 @@ async function init() {
   const mk = await store.getSetting("model");
   if (llm.MODELS[mk]) state.modelKey = mk;
   state.notes = await store.listNotes();
+  state.moods = await store.getList("moods");
+  state.journal = await store.getList("journal");
+  state.suggest = (await store.getSetting("suggestNotes")) !== false;
+  // Reopen the chat you were in (it is saved on the device after every message).
+  const lastId = await store.getSetting("lastChat");
+  if (lastId) { const last = await store.getChat(lastId); if (last?.messages?.length) state.chat = last; }
+  setTheme(readTheme(), { save: false });
   applyLanguage();
   if (!(await store.getSetting("ack"))) openDisclaimer();
   setupInstallTip();
@@ -580,5 +689,240 @@ function watchLifecycle() {
   window.addEventListener("freeze", () => llm.markSuspect());
   window.addEventListener("pageshow", (e) => { if (e.persisted) llm.markSuspect(); });
 }
+
+// ---------- feel-better tools (no AI needed) ----------
+let currentTool = null;
+function openTool(name) {
+  stopBreathing();
+  currentTool = name;
+  $("toolsHome").classList.toggle("hidden", !!name);
+  document.querySelectorAll("#tab-tools .tool").forEach((d) => d.classList.toggle("hidden", d.id !== `tool-${name}`));
+  if (name === "breathe") resetBreathing();
+  if (name === "ground") startGrounding();
+  if (name === "journal" && !journalPrompt) newJournalPrompt();
+  $("tab-tools").scrollTop = 0;
+}
+document.querySelectorAll("[data-tool]").forEach((b) => (b.onclick = () => openTool(b.dataset.tool)));
+document.querySelectorAll("#tab-tools .back").forEach((b) => (b.onclick = () => openTool(null)));
+$("sosAll").onclick = () => showTab("help");
+$("moodHelp").onclick = () => showTab("help");
+
+function renderTools() {
+  renderMoodForm(); renderMoodHistory(); renderJournal();
+  if (currentTool === "breathe" && !breath.timer) resetBreathing();
+  if (currentTool === "ground") renderGrounding();
+  if (journalPrompt) $("journalPrompt").textContent = journalPrompt;
+}
+// The crisis card also guards what you type into the tools: the same plain-code check as the chat.
+function toolCrisis(box, text) {
+  box.replaceChildren();
+  const c = detectCrisis(text);
+  if (!c.crisis) return false;
+  box.append(crisisCard({ cats: c.categories, lang: detectLanguage(text) || getLang() }));
+  return true;
+}
+
+// mood check-in
+const mood = { level: 0, tags: new Set() };
+function renderMoodForm() {
+  const faces = $("moodFaces");
+  faces.replaceChildren(...tools.MOODS.map((m) => {
+    const b = el("button", `face${mood.level === m.level ? " on" : ""}`);
+    b.type = "button"; b.dataset.mood = m.level;
+    b.setAttribute("role", "radio"); b.setAttribute("aria-checked", String(mood.level === m.level));
+    b.append(el("span", "", m.emoji), document.createTextNode(t(`mood.l${m.level}`)));
+    b.onclick = () => { mood.level = m.level; renderMoodForm(); };
+    return b;
+  }));
+  $("moodTags").replaceChildren(...tools.MOOD_TAGS.map((tag) => {
+    const b = el("button", `chip${mood.tags.has(tag) ? " on" : ""}`, t(`mood.tag.${tag}`));
+    b.type = "button"; b.dataset.tag = tag;
+    b.setAttribute("aria-pressed", String(mood.tags.has(tag)));
+    b.onclick = () => { if (mood.tags.has(tag)) mood.tags.delete(tag); else mood.tags.add(tag); renderMoodForm(); };
+    return b;
+  }));
+}
+function renderMoodHistory() {
+  const days = tools.moodDays(state.moods, 14);
+  const today = new Date(); today.setHours(0, 0, 0, 0);
+  $("moodStrip").replaceChildren(...days.map((d) => {
+    const cell = el("div", `d${d.day === today.getTime() ? " today" : ""}`);
+    cell.title = new Date(d.day).toLocaleDateString(getLang());
+    cell.append(el("span", "", d.avg == null ? "·" : tools.emojiFor(d.avg)), document.createTextNode(new Date(d.day).toLocaleDateString(getLang(), { weekday: "narrow" })));
+    return cell;
+  }));
+  const ul = $("moodList");
+  ul.replaceChildren();
+  $("moodDelAll").classList.toggle("hidden", !state.moods.length);
+  if (!state.moods.length) { const li = el("li"); li.append(el("span", "t", t("mood.empty"))); ul.append(li); return; }
+  for (const m of state.moods.slice(0, 10)) {
+    const li = el("li");
+    const words = [t(`mood.l${m.level}`), ...(m.tags || []).map((x) => t(`mood.tag.${x}`))].join(" · ");
+    const span = el("span", "t");
+    span.append(document.createTextNode(`${tools.emojiFor(m.level)} ${words}`));
+    if (m.note) span.append(el("span", "meta", `“${m.note}”`));
+    span.append(el("span", "meta", new Date(m.ts).toLocaleString(getLang(), { dateStyle: "medium", timeStyle: "short" })));
+    const del = el("button", "del", t("me.delete")); del.type = "button";
+    del.onclick = async () => { state.moods = state.moods.filter((x) => x.id !== m.id); await store.setList("moods", state.moods); renderMoodHistory(); };
+    li.append(span, del);
+    ul.append(li);
+  }
+}
+$("moodSave").onclick = async () => {
+  if (!mood.level) { setMsg($("moodMsg"), t("mood.pick"), "bad"); return; }
+  const note = $("moodNote").value.replace(/\s+/g, " ").trim().slice(0, 200);
+  const entry = { id: store.newId(), level: mood.level, tags: [...mood.tags], note, ts: Date.now() };
+  state.moods = tools.addEntry(state.moods, entry, tools.MAX_MOODS);
+  try { await store.setList("moods", state.moods); } catch { /* storage full */ }
+  const crisis = toolCrisis($("moodCrisis"), note);
+  $("moodLow").classList.toggle("hidden", crisis || entry.level > 2);
+  setMsg($("moodMsg"), t("mood.saved"), "ok");
+  mood.level = 0; mood.tags.clear(); $("moodNote").value = "";
+  renderMoodForm(); renderMoodHistory();
+};
+$("moodTalk").onclick = () => { showTab("chat"); $("input").value = t("mood.talk.prefill"); autosize(); $("input").focus(); };
+$("moodBreathe").onclick = () => openTool("breathe");
+$("moodDelAll").onclick = async () => {
+  if (!confirm(t("mood.confirm"))) return;
+  state.moods = []; await store.setList("moods", []); renderMoodHistory();
+};
+
+// breathing
+const breath = { kind: "box", timer: null, steps: [], i: 0, left: 0 };
+function resetBreathing() {
+  stopBreathing();
+  document.querySelectorAll("[data-breath]").forEach((b) => b.classList.toggle("on", b.dataset.breath === breath.kind));
+  $("breathDesc").textContent = t(`breathe.${breath.kind}.d`);
+  const c = $("breathCircle");
+  c.style.transitionDuration = "0.6s";
+  c.dataset.phase = "idle";
+  $("breathLabel").textContent = "";
+  $("breathCount").textContent = "";
+  $("breathRound").textContent = t("breathe.ready");
+  $("breathGo").textContent = t("breathe.start");
+}
+function stopBreathing() {
+  if (breath.timer) { clearInterval(breath.timer); breath.timer = null; }
+}
+function breathStep() {
+  const st = breath.steps[breath.i];
+  const c = $("breathCircle");
+  const prev = breath.steps[breath.i - 1];
+  // "hold" keeps the size the circle had: full after breathing in, small after breathing out
+  const phase = st.key === "hold" ? (prev?.key === "out" ? "hold-empty" : "hold-full") : st.key;
+  c.style.transitionDuration = `${st.s}s`;
+  c.dataset.phase = phase;
+  $("breathLabel").textContent = t(`breathe.${st.key}`);
+  breath.left = st.s;
+  $("breathCount").textContent = String(breath.left);
+  $("breathRound").textContent = t("breathe.round", { r: st.round, n: tools.BREATHING[breath.kind].rounds });
+}
+function startBreathing() {
+  stopBreathing();
+  breath.steps = tools.breathPlan(breath.kind);
+  breath.i = 0;
+  $("breathGo").textContent = t("breathe.stop");
+  breathStep();
+  breath.timer = setInterval(() => {
+    breath.left -= 1;
+    if (breath.left > 0) { $("breathCount").textContent = String(breath.left); return; }
+    breath.i += 1;
+    if (breath.i >= breath.steps.length) {
+      stopBreathing();
+      const c = $("breathCircle");
+      c.style.transitionDuration = "1s";
+      c.dataset.phase = "done";
+      $("breathLabel").textContent = "✓";
+      $("breathCount").textContent = "";
+      $("breathRound").textContent = t("breathe.done");
+      $("breathGo").textContent = t("breathe.start");
+      return;
+    }
+    breathStep();
+  }, 1000);
+}
+$("breathGo").onclick = () => { if (breath.timer) resetBreathing(); else startBreathing(); };
+document.querySelectorAll("[data-breath]").forEach((b) => (b.onclick = () => { breath.kind = b.dataset.breath; resetBreathing(); }));
+document.addEventListener("visibilitychange", () => { if (document.hidden && breath.timer) resetBreathing(); });
+
+// 5-4-3-2-1 grounding
+const ground = { step: 0, taps: 0 };
+function startGrounding() { ground.step = 0; ground.taps = 0; renderGrounding(); }
+function renderGrounding() {
+  const done = ground.step >= tools.GROUNDING.length;
+  $("groundDone").classList.toggle("hidden", !done);
+  $("groundNext").classList.toggle("hidden", done);
+  $("groundRestart").classList.toggle("hidden", !done);
+  document.querySelector("#tool-ground .ground-card").classList.toggle("hidden", done);
+  if (done) return;
+  const g = tools.GROUNDING[ground.step];
+  $("groundNum").textContent = String(g.n);
+  $("groundText").textContent = t(`ground.${g.sense}`, { n: g.n });
+  $("groundDots").replaceChildren(...Array.from({ length: g.n }, (_, i) => {
+    const d = el("button", `dot${i < ground.taps ? " on" : ""}`); d.type = "button";
+    d.setAttribute("aria-label", `${i + 1}`);
+    d.onclick = () => { ground.taps = Math.max(ground.taps, i + 1); if (ground.taps >= g.n) { setTimeout(groundNext, 450); } renderGrounding(); };
+    return d;
+  }));
+}
+function groundNext() { ground.step += 1; ground.taps = 0; renderGrounding(); }
+$("groundNext").onclick = groundNext;
+$("groundRestart").onclick = startGrounding;
+$("groundCheckin").onclick = () => openTool("mood");
+
+// journal
+let journalPrompt = "";
+function newJournalPrompt() { journalPrompt = tools.nextPrompt(getLang(), journalPrompt); $("journalPrompt").textContent = journalPrompt; }
+$("journalAnother").onclick = newJournalPrompt;
+function renderJournal() {
+  const ul = $("journalList");
+  ul.replaceChildren();
+  $("journalDelAll").classList.toggle("hidden", !state.journal.length);
+  if (!state.journal.length) { const li = el("li"); li.append(el("span", "t", t("journal.empty"))); ul.append(li); return; }
+  for (const j of state.journal.slice(0, 30)) {
+    const li = el("li");
+    const span = el("span", "t");
+    span.append(el("span", "meta", `${new Date(j.ts).toLocaleString(getLang(), { dateStyle: "medium", timeStyle: "short" })}${j.prompt ? ` · ${j.prompt}` : ""}`), document.createTextNode(j.text));
+    const del = el("button", "del", t("journal.delete")); del.type = "button";
+    del.onclick = async () => { state.journal = state.journal.filter((x) => x.id !== j.id); await store.setList("journal", state.journal); renderJournal(); };
+    li.append(span, del);
+    ul.append(li);
+  }
+}
+$("journalSave").onclick = async () => {
+  const text = $("journalText").value.trim();
+  if (!text) return;
+  const entry = { id: store.newId(), prompt: journalPrompt, text: text.slice(0, 4000), ts: Date.now() };
+  state.journal = tools.addEntry(state.journal, entry, tools.MAX_JOURNAL);
+  try { await store.setList("journal", state.journal); } catch { /* storage full */ }
+  toolCrisis($("journalCrisis"), text);
+  $("journalText").value = "";
+  setMsg($("journalMsg"), t("journal.saved"), "ok");
+  renderJournal();
+};
+$("journalTalk").onclick = () => {
+  const text = $("journalText").value.trim();
+  showTab("chat");
+  if (text) { $("input").value = text.slice(0, 2000); autosize(); }
+  $("input").focus();
+};
+$("journalDelAll").onclick = async () => {
+  if (!confirm(t("journal.confirm"))) return;
+  state.journal = []; await store.setList("journal", []); renderJournal();
+};
+
+// ---------- light / dark ----------
+const THEME_KEY = "friend-theme";
+function readTheme() { try { const v = localStorage.getItem(THEME_KEY); return v === "light" || v === "dark" ? v : "auto"; } catch { return "auto"; } }
+function setTheme(theme, { save = true } = {}) {
+  const root = document.documentElement;
+  if (theme === "light" || theme === "dark") root.dataset.theme = theme; else delete root.dataset.theme;
+  if (save) { try { if (theme === "auto") localStorage.removeItem(THEME_KEY); else localStorage.setItem(THEME_KEY, theme); } catch { /* no storage */ } }
+  const light = "#faf6f0", dark = "#14161a";
+  $("themeLight").content = theme === "dark" ? dark : light;
+  $("themeDark").content = theme === "light" ? light : dark;
+  $("themeSelect").value = theme;
+}
+$("themeSelect").onchange = (e) => setTheme(e.target.value);
 
 init();

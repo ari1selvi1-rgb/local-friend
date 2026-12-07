@@ -19,9 +19,9 @@ test("system prompt asks for the user's language", () => {
 
 test("notes are included only when there are some, and only the text", () => {
   assert.equal(notesBlock([]), "");
-  assert.ok(!systemPrompt({ lang: "en", notes: [] }).includes("ASKED YOU TO REMEMBER"));
+  assert.ok(!systemPrompt({ lang: "en", notes: [] }).includes("ABOUT THE USER"));
   const sp = systemPrompt({ lang: "en", notes: [{ id: "1", text: "my dog is called Max", createdAt: 1 }, { text: "I am shy" }] });
-  assert.match(sp, /ASKED YOU TO REMEMBER/);
+  assert.match(sp, /ABOUT THE USER/);
   assert.match(sp, /- my dog is called Max/);
   assert.match(sp, /- I am shy/);
   assert.ok(!sp.includes('"id"'));

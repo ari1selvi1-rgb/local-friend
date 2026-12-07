@@ -263,3 +263,25 @@ test("two sends at once are serialized, not interleaved on the engine", async ()
   assert.deepEqual(log.filter((x) => x.startsWith("generate")), ["generate:start", "generate:end", "generate:start", "generate:end"]);
   configureLlm({ instant: true, log: null });
 });
+
+test("answers are asked for with the anti-repeat settings; a retry can override them", async () => {
+  const seen = [];
+  const fake = (id) => ({
+    engine: {
+      interruptGenerate() {}, async unload() {},
+      chat: { completions: { async create(req) { seen.push(req); return (async function* () { yield { choices: [{ delta: { content: "Hi." } }] }; })(); } } },
+    },
+    id, worker: null,
+  });
+  configureLlm({ reset: true, mock: true, instant: true, downloaded: new Set(), loadImpl: async (id) => fake(id) });
+  const msgs = [{ role: "system", content: "x" }, { role: "user", content: "hi" }];
+  assert.equal(await streamChat(msgs, null, { id: small16 }), "Hi.");
+  assert.equal(seen[0].stream, true);
+  assert.ok(seen[0].repetition_penalty > 1 && seen[0].frequency_penalty > 0 && seen[0].presence_penalty > 0);
+  assert.ok(seen[0].max_tokens <= 300 && seen[0].temperature === 0.7);
+  assert.ok(Array.isArray(seen[0].stop));
+  await streamChat(msgs, null, { id: small16, gen: { temperature: 0.95, repetition_penalty: 1.15 } });
+  assert.equal(seen[1].temperature, 0.95);
+  assert.equal(seen[1].repetition_penalty, 1.15);
+  configureLlm({ loadImpl: null });
+});

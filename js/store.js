@@ -62,12 +62,25 @@ export async function addNote(text) {
   await tx(["notes"], "readwrite", (t) => { t.objectStore("notes").put(note); });
   return note;
 }
+export async function updateNote(id, text) {
+  const clean = String(text ?? "").replace(/\s+/g, " ").trim().slice(0, 300);
+  if (!clean) return null;
+  const old = await tx(["notes"], "readonly", (t) => t.objectStore("notes").get(id));
+  if (!old) return null;
+  const note = { ...old, text: clean, updatedAt: Date.now() };
+  await tx(["notes"], "readwrite", (t) => { t.objectStore("notes").put(note); });
+  return note;
+}
 export const deleteNote = (id) => tx(["notes"], "readwrite", (t) => { t.objectStore("notes").delete(id); });
 export const deleteAllNotes = () => tx(["notes"], "readwrite", (t) => { t.objectStore("notes").clear(); });
 
 // ---- settings ----
 export const getSetting = (key) => tx(["kv"], "readonly", (t) => t.objectStore("kv").get(key));
 export const setSetting = (key, value) => tx(["kv"], "readwrite", (t) => { t.objectStore("kv").put(value, key); });
+
+// ---- lists kept in the settings store (no database upgrade needed): mood check-ins and journal entries ----
+export async function getList(key) { const v = await getSetting(key); return Array.isArray(v) ? v : []; }
+export const setList = (key, list) => setSetting(key, Array.isArray(list) ? list : []);
 
 /** Delete every chat, note and setting. */
 export async function wipeEverything() {

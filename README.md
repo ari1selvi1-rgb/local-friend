@@ -6,7 +6,7 @@
 
 [Français ↓](#français)
 
-![Chat](docs/04-chat.png) ![Crisis card](docs/06-crisis-card.png) ![Get help](docs/07-get-help.png)
+![Chat](docs/15-suggest.png) ![Tools](docs/16-tools.png) ![Breathing](docs/18-breathing.png) ![Crisis card](docs/06-crisis-card.png)
 
 *The screenshots use a scripted test engine so the UI can be tested without a GPU. They show the screens, not the real model's wording.*
 
@@ -32,6 +32,14 @@ Good to know:
 ## Install on a computer
 
 Chrome or Edge (recent) work too: open the same address and use the browser's *Install* button. Firefox and Safari on Mac may not have WebGPU enabled yet.
+
+## What's new in 0.2.0
+
+- **Better replies from the small AI.** A shorter, clearer personality with tone examples in your language (EN/FR/DE): warm, 2-3 sentences, one good question, honest pushback instead of agreeing with everything. The app now stops the small model from copying itself: older answers are cut to one sentence in what the AI sees, repetition penalties are on, and an answer that copies an earlier one is thrown away and written again once.
+- **Memory you control.** *About me* lines can be edited. When you mention something like "my dog is called Max", the app offers to remember it, and nothing is saved unless you tap **Save** (you can switch the suggestions off). The chat you were in opens again next time.
+- **Tools that work without the AI** (also offline, also on phones that can't run the AI): a **mood check-in** with a 14-day history, **breathing** (box 4-4-4-4, 4-7-8, calm 4-6) with an animated circle, **5-4-3-2-1 grounding**, and a **journal** with questions to write about. Crisis words typed into a mood note or the journal show the same help card as the chat. A **Call 147** button is on the Tools screen, and *Need help now?* is on every screen.
+- **Polish:** typing dots, the answer streams in with a cursor, a Stop button that keeps what was written, conversation starters, Light / Dark / Automatic in Settings, and a link for help outside Switzerland.
+- **Updates:** every script and style URL carries the build id (`?v=…`) and a test checks that every file the app loads is published, so an update can't get stuck on a missing file.
 
 ## What it is (and isn't)
 
@@ -72,7 +80,8 @@ Checked on 147.ch, 143.ch and ch.ch in December 2026. Please re-check if you for
 - Chats, notes and settings are stored **only on your device** (IndexedDB). No account. No analytics. No server of ours. See the code: it makes no requests except the model download.
 - The only thing ever downloaded besides the app itself is the **AI model**, once: model files from Hugging Face and the GPU program from GitHub (`raw.githubusercontent.com`). After that the app works offline. The app's own code and the WebLLM library are served from the same place as the page (no CDN).
 - **Settings → Delete all chats**, or **Delete everything**, wipes it. You can also delete single chats (**History**) and single notes.
-- **About me** is an optional list of things you want the friend to keep in mind. You write it, you delete it. Don't put passwords, addresses or phone numbers in it.
+- **About me** is an optional list of things you want the friend to keep in mind. You write it, edit it, delete it. The app may *suggest* a line from what you wrote in a chat, but only saves it when you tap Save. It never suggests anything with long numbers, e-mail or street addresses. Don't put passwords, addresses or phone numbers in it.
+- **Mood check-ins and the journal** stay on the device. The AI sees only today's latest check-in (the face and the words you picked, not your note). The journal is never given to the AI.
 - Anyone who can unlock your phone can open the app. Delete chats whenever you like.
 
 ## Models
@@ -102,11 +111,11 @@ To try it from an iPhone on your network you need HTTPS (Safari only enables Web
 ### Tests
 
 ```bash
-npm test                          # unit tests: crisis detection (FR/EN/DE), storage, prompts, language, offline file list
-npm run smoke                     # headless Chrome as an iPhone (iOS 26 Safari user agent, 393x852): 49 checks, writes docs/*.png
+npm test                          # 79 unit tests: crisis detection (FR/EN/DE), storage, what the AI is told (with a snapshot), anti-copy check, memory suggestions, tools, offline file list
+npm run smoke                     # headless Chrome as an iPhone (iOS 26 Safari user agent, 393x852): 122 checks, writes docs/*.png
 npm run smoke -- --real-ai        # also downloads the real small model and chats with it (slow, uses a software GPU)
 npm run smoke -- --url https://<user>.github.io/local-friend/   # the same checks against a published copy
-node scripts/upgrade-test.mjs     # installs the OLD releases (0.1.0, 0.1.1) from git, publishes the new files, checks the installed app replaces itself
+node scripts/upgrade-test.mjs     # installs the OLD releases (0.1.0, 0.1.1, 0.1.3, 0.1.4) from git, publishes the new files, checks the installed app replaces itself, reopened or left open, and keeps chats and notes
 node scripts/real-test.mjs        # real model on a real WebGPU device: reply, lost engine, killed worker, reopen (needs a GPU, see below)
 ```
 
@@ -125,7 +134,7 @@ then open the address again in Safari and add it to the Home Screen again.
 
 The header shows the version and a build id, for example `v0.1.3 · fdedfd`. The app checks for a new version every time it is opened or comes back to the front, and reloads itself at most once per version (never while an answer is being written, never in a loop). If the id in the header is older than the one on GitHub, close the app completely (swipe it away in the app switcher) and open it again.
 
-After changing any file in `css/`, `js/`, `icons/`, `vendor/` or `index.html`, run `npm run precache` so the offline file list in `sw.js` is up to date (a test checks this).
+After changing any file in `css/`, `js/`, `icons/`, `vendor/` or `index.html`, run `npm run precache` so the offline file list in `sw.js`, the build id and the `?v=` URLs in the pages are up to date (a test checks this).
 
 ### Publish (GitHub Pages)
 
@@ -137,7 +146,9 @@ Settings → Pages → *Deploy from a branch* → branch `main`, folder `/ (root
 index.html, manifest.webmanifest, sw.js   the installable app + offline cache
 css/app.css                               look (light + dark, iPhone safe areas)
 js/crisis.js                              safety checks (before the AI) + helplines
-js/prompts.js                             the friend's personality and what the AI is told
+js/prompts.js                             the friend's personality, what the AI is told, the anti-copy check
+js/memory.js                              "remember this?" suggestions (plain patterns, no AI)
+js/tools.js                               mood, breathing, grounding and journal data
 js/llm.js, llm-worker.js                  on-device AI (WebLLM) + a scripted test engine (?mock-ai)
 js/store.js                               on-device storage (chats, notes, settings)
 js/i18n.js, lang.js                       FR/EN/DE screens and language detection
@@ -171,6 +182,8 @@ MIT, see [LICENSE](LICENSE). WebLLM is Apache-2.0 (see `vendor/web-llm/LICENSE`)
 5. Parle. Ensuite ça marche **hors ligne**.
 
 **Sécurité** : avant que l'IA ne lise ton message, du code simple repère les mots liés au suicide, à l'automutilation, aux abus, aux violences ou à une surdose (français, anglais, allemand). Il affiche alors une carte avec les numéros (147, 143, 144, 117, 112) et un court message bienveillant ; l'IA n'est pas sollicitée pour ce message. Ce repérage peut rater des choses : ce n'est pas un soin.
+
+**Nouveau en 0.2.0** : réponses plus courtes et plus justes (l'IA ne se répète plus), « Moi » modifiable avec des suggestions que tu acceptes ou non, et des **outils sans IA** : humeur du jour, respiration (carrée, 4-7-8), ancrage 5-4-3-2-1 et journal. Bouton « Appeler le 147 » dans les outils, thème clair/sombre.
 
 **Confidentialité** : chats et notes restent uniquement sur l'appareil. **Réglages → Effacer tous les chats** ou **Tout effacer** supprime tout.
 

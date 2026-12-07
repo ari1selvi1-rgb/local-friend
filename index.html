@@ -3,12 +3,12 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval' blob:; worker-src 'self' blob:; connect-src 'self' blob: data: https://huggingface.co https://*.huggingface.co https://*.hf.co https://raw.githubusercontent.com; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; object-src 'none'; base-uri 'self'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'sha256-hyvMiD/Wi6/5sKFq8V1dDzn5k5vo8K4cVFNDb0Wpleo=' 'wasm-unsafe-eval' blob:; worker-src 'self' blob:; connect-src 'self' blob: data: https://huggingface.co https://*.huggingface.co https://*.hf.co https://raw.githubusercontent.com; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; object-src 'none'; base-uri 'self'; form-action 'none'">
   <meta name="referrer" content="no-referrer">
   <title>Local Friend</title>
   <meta name="description" content="A private chat friend that runs on your phone. It listens, it is honest, and nothing leaves your device.">
-  <meta name="theme-color" content="#faf6f0" media="(prefers-color-scheme: light)">
-  <meta name="theme-color" content="#14161a" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#faf6f0" media="(prefers-color-scheme: light)" id="themeLight">
+  <meta name="theme-color" content="#14161a" media="(prefers-color-scheme: dark)" id="themeDark">
   <meta name="color-scheme" content="light dark">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="mobile-web-app-capable" content="yes">
@@ -18,9 +18,12 @@
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="icon" href="icons/icon-192.png" type="image/png">
   <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
-  <link rel="stylesheet" href="css/app.css">
-  <script src="js/boot.js"></script>
-  <script type="module" src="js/app.js"></script>
+  <!-- IMPORTMAP-START -->
+  <script type="importmap">{"imports":{"./js/app.js":"./js/app.js?v=36d5fa6b05e0","./js/boot.js":"./js/boot.js?v=36d5fa6b05e0","./js/build.js":"./js/build.js?v=36d5fa6b05e0","./js/crisis.js":"./js/crisis.js?v=36d5fa6b05e0","./js/i18n.js":"./js/i18n.js?v=36d5fa6b05e0","./js/lang.js":"./js/lang.js?v=36d5fa6b05e0","./js/llm-worker.js":"./js/llm-worker.js?v=36d5fa6b05e0","./js/llm.js":"./js/llm.js?v=36d5fa6b05e0","./js/memory.js":"./js/memory.js?v=36d5fa6b05e0","./js/prompts.js":"./js/prompts.js?v=36d5fa6b05e0","./js/safe.js":"./js/safe.js?v=36d5fa6b05e0","./js/store.js":"./js/store.js?v=36d5fa6b05e0","./js/tools.js":"./js/tools.js?v=36d5fa6b05e0","./vendor/web-llm/index.js":"./vendor/web-llm/index.js?v=36d5fa6b05e0"}}</script>
+  <!-- IMPORTMAP-END -->
+  <link rel="stylesheet" href="css/app.css?v=36d5fa6b05e0">
+  <script src="js/boot.js?v=36d5fa6b05e0"></script>
+  <script type="module" src="js/app.js?v=36d5fa6b05e0"></script>
 </head>
 <body>
   <header class="top">
@@ -57,6 +60,12 @@
             <li id="ob-ai" data-i18n="empty.s2"></li>
             <li id="ob-chat" data-i18n="empty.s3"></li>
           </ol>
+          <div id="starters" class="starters" aria-label="Ideas to start">
+            <button type="button" class="chip" data-start="start.1" data-i18n="start.1"></button>
+            <button type="button" class="chip" data-start="start.2" data-i18n="start.2"></button>
+            <button type="button" class="chip" data-start="start.3" data-i18n="start.3"></button>
+            <button type="button" class="chip calm" id="startCalm" data-i18n="start.calm"></button>
+          </div>
           <button type="button" id="emptyGet" class="primary hidden"></button>
           <div id="emptyLoad" class="hidden"><progress id="emptyBar" max="1" value="0"></progress><div id="emptyText" class="hint"></div></div>
           <p id="emptyNoGpu" class="msg bad hidden" data-i18n-html="empty.nogpu"></p>
@@ -80,6 +89,103 @@
       </form>
     </section>
 
+    <!-- TOOLS (no AI needed) -->
+    <section id="tab-tools" class="panel hidden" aria-label="Tools">
+      <div id="toolsHome">
+        <h2 data-i18n="tools.title"></h2>
+        <p class="hint" data-i18n="tools.intro"></p>
+        <div class="tool-grid">
+          <button type="button" class="tool-btn" data-tool="mood"><span class="ti">🙂</span><b data-i18n="tool.mood"></b><small data-i18n="tool.mood.d"></small></button>
+          <button type="button" class="tool-btn" data-tool="breathe"><span class="ti">🌬️</span><b data-i18n="tool.breathe"></b><small data-i18n="tool.breathe.d"></small></button>
+          <button type="button" class="tool-btn" data-tool="ground"><span class="ti">🖐️</span><b data-i18n="tool.ground"></b><small data-i18n="tool.ground.d"></small></button>
+          <button type="button" class="tool-btn" data-tool="journal"><span class="ti">📓</span><b data-i18n="tool.journal"></b><small data-i18n="tool.journal.d"></small></button>
+        </div>
+        <div class="sos">
+          <span data-i18n="tools.sos"></span>
+          <div class="sos-actions"><a href="tel:147" class="sos-call" data-i18n="tools.sos.call"></a><button type="button" class="chip" id="sosAll" data-i18n="tools.sos.all"></button></div>
+        </div>
+      </div>
+
+      <div id="tool-mood" class="tool hidden">
+        <button type="button" class="linkbtn back" data-i18n="tools.back"></button>
+        <h2 data-i18n="tool.mood"></h2>
+        <p class="q" data-i18n="mood.q"></p>
+        <div id="moodFaces" class="faces" role="radiogroup"></div>
+        <p class="hint" data-i18n="mood.tags"></p>
+        <div id="moodTags" class="tags"></div>
+        <input id="moodNote" type="text" maxlength="200" data-i18n-ph="mood.note.ph" aria-label="Note">
+        <button type="button" id="moodSave" class="primary wide" data-i18n="mood.save"></button>
+        <div id="moodMsg" class="msg hidden"></div>
+        <div id="moodCrisis"></div>
+        <div id="moodLow" class="low-box hidden">
+          <p data-i18n="mood.low"></p>
+          <div class="row-wrap">
+            <button type="button" class="chip" id="moodTalk" data-i18n="mood.low.talk"></button>
+            <button type="button" class="chip" id="moodBreathe" data-i18n="mood.low.breathe"></button>
+            <button type="button" class="chip" id="moodHelp" data-i18n="tools.sos.all"></button>
+          </div>
+        </div>
+        <h3 data-i18n="mood.history"></h3>
+        <div id="moodStrip" class="strip"></div>
+        <h3 data-i18n="mood.recent"></h3>
+        <ul id="moodList" class="list"></ul>
+        <p class="hint small-print" data-i18n="mood.ai"></p>
+        <button type="button" id="moodDelAll" class="danger-outline hidden" data-i18n="mood.delall"></button>
+      </div>
+
+      <div id="tool-breathe" class="tool hidden">
+        <button type="button" class="linkbtn back" data-i18n="tools.back"></button>
+        <h2 data-i18n="tool.breathe"></h2>
+        <div class="row-wrap" id="breathModes" role="group">
+          <button type="button" class="chip" data-breath="box" data-i18n="breathe.box"></button>
+          <button type="button" class="chip" data-breath="478" data-i18n="breathe.478"></button>
+          <button type="button" class="chip" data-breath="calm" data-i18n="breathe.calm"></button>
+        </div>
+        <p class="hint" id="breathDesc"></p>
+        <div class="breath-stage">
+          <div id="breathCircle" class="breath-circle" data-phase="idle"><div class="breath-inner"><b id="breathLabel"></b><span id="breathCount"></span></div></div>
+        </div>
+        <p class="hint center" id="breathRound" aria-live="polite"></p>
+        <button type="button" id="breathGo" class="primary wide" data-i18n="breathe.start"></button>
+        <p class="hint small-print" data-i18n="breathe.dizzy"></p>
+      </div>
+
+      <div id="tool-ground" class="tool hidden">
+        <button type="button" class="linkbtn back" data-i18n="tools.back"></button>
+        <h2 data-i18n="tool.ground"></h2>
+        <p class="hint" data-i18n="ground.intro"></p>
+        <div class="ground-card">
+          <div id="groundNum" class="ground-num"></div>
+          <p id="groundText" class="q"></p>
+          <div id="groundDots" class="dots"></div>
+        </div>
+        <div id="groundDone" class="low-box hidden">
+          <p data-i18n="ground.done"></p>
+          <div class="row-wrap"><button type="button" class="chip" id="groundCheckin" data-i18n="ground.checkin"></button></div>
+        </div>
+        <button type="button" id="groundNext" class="primary wide" data-i18n="ground.next"></button>
+        <button type="button" id="groundRestart" class="chip wide hidden" data-i18n="ground.restart"></button>
+      </div>
+
+      <div id="tool-journal" class="tool hidden">
+        <button type="button" class="linkbtn back" data-i18n="tools.back"></button>
+        <h2 data-i18n="tool.journal"></h2>
+        <p id="journalPrompt" class="q"></p>
+        <button type="button" id="journalAnother" class="chip" data-i18n="journal.another"></button>
+        <textarea id="journalText" rows="6" maxlength="4000" data-i18n-ph="journal.ph" aria-label="Journal"></textarea>
+        <div class="row-wrap">
+          <button type="button" id="journalSave" class="primary" data-i18n="journal.save"></button>
+          <button type="button" id="journalTalk" class="chip" data-i18n="journal.talk"></button>
+        </div>
+        <div id="journalMsg" class="msg hidden"></div>
+        <div id="journalCrisis"></div>
+        <p class="hint small-print" data-i18n="journal.private"></p>
+        <h3 data-i18n="journal.entries"></h3>
+        <ul id="journalList" class="list journal-list"></ul>
+        <button type="button" id="journalDelAll" class="danger-outline hidden" data-i18n="journal.delall"></button>
+      </div>
+    </section>
+
     <!-- ABOUT ME -->
     <section id="tab-me" class="panel hidden" aria-label="About me">
       <h2 data-i18n="me.title"></h2>
@@ -90,6 +196,7 @@
       </form>
       <p class="hint small-print" data-i18n="me.warn"></p>
       <ul id="notes" class="list"></ul>
+      <label class="switch-row"><input type="checkbox" id="suggestToggle"> <span data-i18n="me.suggest"></span></label>
       <button type="button" id="notesDeleteAll" class="danger-outline hidden" data-i18n="me.delall"></button>
     </section>
 
@@ -98,6 +205,7 @@
       <h2 data-i18n="help.title"></h2>
       <p class="hint" data-i18n="help.intro"></p>
       <div id="helpList" class="resources"></div>
+      <div id="helpIntl" class="res intl"></div>
       <h3 data-i18n="help.talk.title"></h3>
       <p class="hint" data-i18n="help.talk"></p>
       <p class="hint small-print" data-i18n="help.checked"></p>
@@ -114,6 +222,15 @@
           <option value="en">English</option>
           <option value="fr">Français</option>
           <option value="de">Deutsch</option>
+        </select>
+      </div>
+
+      <div class="card">
+        <h3 data-i18n="set.theme"></h3>
+        <select id="themeSelect" aria-label="Appearance">
+          <option value="auto" data-i18n="set.theme.auto">Automatic</option>
+          <option value="light" data-i18n="set.theme.light">Light</option>
+          <option value="dark" data-i18n="set.theme.dark">Dark</option>
         </select>
       </div>
 
@@ -149,6 +266,7 @@
 
   <nav class="tabbar" aria-label="Main">
     <button class="tab active" data-tab="chat"><span>💬</span><b data-i18n="tab.chat">Chat</b></button>
+    <button class="tab" data-tab="tools"><span>🌿</span><b data-i18n="tab.tools">Tools</b></button>
     <button class="tab" data-tab="me"><span>📝</span><b data-i18n="tab.me">About me</b></button>
     <button class="tab" data-tab="help"><span>🆘</span><b data-i18n="tab.help">Get help</b></button>
     <button class="tab" data-tab="settings"><span>⚙️</span><b data-i18n="tab.settings">Settings</b></button>

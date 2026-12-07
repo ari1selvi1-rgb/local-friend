@@ -1,7 +1,7 @@
 // Service worker: keeps the app working with no internet, and replaces itself when a new version is published.
 // The file list below is written by `npm run precache` (scripts/precache.mjs). Do not edit it by hand.
 /* PRECACHE-START */
-const VERSION = "5910f0eb9ac2";
+const VERSION = "36d5fa6b05e0";
 const PRECACHE = [
   "./",
   "css/app.css",
@@ -18,9 +18,11 @@ const PRECACHE = [
   "js/lang.js",
   "js/llm-worker.js",
   "js/llm.js",
+  "js/memory.js",
   "js/prompts.js",
   "js/safe.js",
   "js/store.js",
+  "js/tools.js",
   "manifest.webmanifest",
   "safe.html",
   "vendor/web-llm/index.js"

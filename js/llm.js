@@ -6,6 +6,9 @@
 // iOS may freeze or kill the web worker (or the GPU) while the page's JS is still
 // around; in that case the engine object looks fine but it cannot answer.
 
+import { BUILD } from "./build.js";
+import { generationParams } from "./prompts.js";
+
 export const MODELS = {
   small: { key: "small", base: "Qwen2.5-0.5B-Instruct", downloadMB: 280, memoryMB: 950 },
   better: { key: "better", base: "Qwen2.5-1.5B-Instruct", downloadMB: 870, memoryMB: 1650 },
@@ -22,7 +25,9 @@ const hooks = {
   loadCount: 0,
   loadImpl: null,
   watchdogMs: 60000,  // no answer/token for this long = the engine is dead, reload it
-  maxTokens: 320,
+  maxTokens: null,    // test only: override the answer length
+  repeatNext: 0,
+  tokenDelay: 15,     // test only: ms between pieces of the test engine's answer      // test only: the test engine repeats its previous answer (to test the anti-copy retry)
 };
 
 function withTimeout(promise, ms, what) {
@@ -234,14 +239,19 @@ const SCRIPT = {
     "That sounds like a really heavy day. It makes sense that you're tired. What was the hardest part of it?",
     "I hear you. I'm not sure \"I always mess everything up\" is quite fair though: what actually went wrong today, and what went fine?",
     "Thanks for telling me. Is there someone close to you, a friend or a family member, who knows how you've been feeling lately?",
+    "Okay, that makes sense. When you picture tomorrow, what's the part you're dreading the most?",
+    "That's a lot to carry on your own. What usually helps you switch off for a bit?",
   ],
   fr: [
     "Ça a l'air d'avoir été une journée vraiment lourde. C'est normal d'être fatigué. Qu'est-ce qui a été le plus dur ?",
     "Je t'entends. Mais « je rate toujours tout », je ne suis pas sûr que ce soit juste : qu'est-ce qui s'est vraiment mal passé, et qu'est-ce qui s'est bien passé ?",
+    "Merci de me le dire. Est-ce qu'il y a quelqu'un de proche, un ami ou quelqu'un de ta famille, qui sait comment tu te sens ces temps ?",
+    "D'accord, je comprends. Quand tu penses à demain, qu'est-ce qui te fait le plus peur ?",
   ],
   de: [
     "Das klingt nach einem echt schweren Tag. Kein Wunder, dass du müde bist. Was war der schwierigste Teil?",
     "Ich höre dich. Ob « ich vermassle immer alles » wirklich stimmt, weiß ich nicht: Was ist heute genau schiefgelaufen, und was lief gut?",
+    "Danke, dass du es mir sagst. Gibt es jemanden, der weiss, wie es dir in letzter Zeit geht?",
   ],
 };
 
@@ -257,7 +267,7 @@ function disposedError() {
 }
 
 function mockEngine(id) {
-  let stop = false; let n = 0;
+  let stop = false; let n = 0; let lastText = "";
   const engine = {
     mock: true,
     id,
@@ -273,16 +283,21 @@ function mockEngine(id) {
           if (hooks.disposedNext > 0) { hooks.disposedNext -= 1; throw disposedError(); }
           note("generate:start");
           stop = false;
-          if (typeof window !== "undefined") window.__lastMessages = req.messages;
+          if (typeof window !== "undefined") {
+            window.__lastMessages = req.messages;
+            window.__requests = [...(window.__requests || []), { messages: req.messages, temperature: req.temperature, repetition_penalty: req.repetition_penalty, max_tokens: req.max_tokens }].slice(-20);
+          }
           const sys = req.messages[0].content;
           const lang = /Reply in French/.test(sys) ? "fr" : /Reply in German/.test(sys) ? "de" : "en";
-          const text = SCRIPT[lang][n++ % SCRIPT[lang].length];
+          let text;
+          if (hooks.repeatNext > 0 && lastText) { hooks.repeatNext -= 1; text = lastText; } else text = SCRIPT[lang][n++ % SCRIPT[lang].length];
+          lastText = text;
           let pieces = 0;
           return (async function* () {
             try {
               for (const piece of text.match(/.{1,10}/gs)) {
                 if (stop) return;
-                if (!hooks.instant) await new Promise((r) => setTimeout(r, 15));
+                if (!hooks.instant) await new Promise((r) => setTimeout(r, hooks.tokenDelay));
                 if (hooks.disposeMidStream > 0 && pieces === 2) { hooks.disposeMidStream -= 1; throw disposedError(); }
                 pieces += 1;
                 yield { choices: [{ delta: { content: piece } }] };
@@ -339,7 +354,7 @@ async function realLoad(id, onProgress) {
   try { await navigator.storage?.persist?.(); } catch { /* best effort */ }
   listenForGpuLoss();
   const workerName = `friend-${Date.now()}-${++workerCount}`;
-  const worker = new Worker(new URL("./llm-worker.js", import.meta.url), { type: "module", name: workerName });
+  const worker = new Worker(new URL(`./llm-worker.js?v=${BUILD}`, import.meta.url), { type: "module", name: workerName });
   try {
     // Keep GPU memory small: 4k context (the model allows 32k, which would reserve far more memory) and small prefill steps.
     const engine = await w.CreateWebWorkerMLCEngine(worker, id, { initProgressCallback: (r) => onProgress?.(r) },
@@ -443,11 +458,11 @@ async function doLoad(wantedId, onProgress, forceReload) {
   return session.engine;
 }
 
-async function generate(engine, messages, onToken) {
+async function generate(engine, messages, onToken, gen = {}) {
   const ms = hooks.watchdogMs;
-  const stream = await withTimeout(engine.chat.completions.create({
-    messages, stream: true, temperature: 0.7, top_p: 0.9, frequency_penalty: 0.3, max_tokens: hooks.maxTokens,
-  }), ms, "start of answer");
+  const params = { ...generationParams(), ...gen };
+  if (hooks.maxTokens) params.max_tokens = hooks.maxTokens;
+  const stream = await withTimeout(engine.chat.completions.create({ messages, stream: true, ...params }), ms, "start of answer");
   const it = stream[Symbol.asyncIterator]();
   let text = "";
   while (true) {
@@ -459,17 +474,22 @@ async function generate(engine, messages, onToken) {
   return text;
 }
 
+/** Stop the answer being written (the text so far is kept). */
+export function interrupt() {
+  try { session.engine?.interruptGenerate?.(); } catch { /* engine gone */ }
+}
+
 /**
  * Stream an answer. Makes sure the engine is loaded first.
  * If the worker/GPU has died (ModelNotLoadedError and similar), reloads once and retries.
  */
-export function streamChat(messages, onToken, { id, onProgress } = {}) {
+export function streamChat(messages, onToken, { id, onProgress, gen } = {}) {
   return withLock(async () => {
     const want = id || session.id;
     await ensureEngineNow(want, { onProgress, forceReload: session.suspect && session.id === want });
     crumbSet(want, "answer");
     try {
-      return await generate(session.engine, messages, onToken);
+      return await generate(session.engine, messages, onToken, gen);
     } catch (e) {
       if (!isEngineLost(e)) throw e;
       // The engine is gone (disposed, device lost, worker dead): drop it and build a brand-new one, never reuse the old object.
@@ -478,7 +498,7 @@ export function streamChat(messages, onToken, { id, onProgress } = {}) {
       session.loaded = false;
       await ensureEngineNow(want, { onProgress, forceReload: true });
       crumbSet(want, "answer");
-      return await generate(session.engine, messages, onToken);
+      return await generate(session.engine, messages, onToken, gen);
     } finally {
       clearCrash();
     }

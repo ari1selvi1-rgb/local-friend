@@ -90,7 +90,7 @@ const newBuild = buildOf(NEW), newVer = appVersionOf(NEW);
 say(`Current tree: v${newVer} build ${newBuild}`);
 
 // A, B, D: older released builds. Count every page load so a reload loop cannot hide.
-for (const [commit, label, maxOpens] of [["b57dec6", "0.1.0", 2], ["4805722", "0.1.1", 2], ["2fa9ae2", "0.1.3", 1]]) {
+for (const [commit, label, maxOpens] of [["b57dec6", "0.1.0", 2], ["4805722", "0.1.1", 2], ["2fa9ae2", "0.1.3", 1], ["7b01357", "0.1.4", 1]]) {
   const old = checkout(commit, `old-${commit}`);
   const { ctx, page } = await openInstalled(old, `Installed ${label} → current`);
   say(`Before: header = ${await versionText(page)}; app version in code = ${appVersionOf(old)}`);
@@ -113,6 +113,37 @@ for (const [commit, label, maxOpens] of [["b57dec6", "0.1.0", 2], ["4805722", "0
   const caches = await page.evaluate(() => caches.keys());
   check(caches.length === 1 && caches[0].endsWith(newBuild), `${label}: old caches are gone (${caches.join(", ")})`);
   await page.screenshot({ path: join(OUT, `upgrade-${commit}-after.png`), timeout: 20000 }).catch((e) => say(`(screenshot skipped: ${e.message.split("\n")[0]})`));
+  await ctx.close();
+}
+
+// F: an older release that stays OPEN (no reopen) while the new version is published: coming back to it is enough.
+for (const [commit, label] of [["2fa9ae2", "0.1.3"], ["7b01357", "0.1.4"]]) {
+  const old = checkout(commit, `open-${commit}`);
+  const { ctx, page } = await openInstalled(old, `Installed ${label}, left open, new version published (no reopen)`);
+  await page.evaluate(async () => {
+    // a chat and a note made in the old version must survive the update
+    const db = await new Promise((res, rej) => { const r = indexedDB.open("local-friend", 1); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+    await new Promise((res) => { const tx = db.transaction(["notes", "chats"], "readwrite"); tx.objectStore("notes").put({ id: "n1", text: "I play football", createdAt: 1 }); tx.objectStore("chats").put({ id: "c1", title: "old chat", createdAt: 1, updatedAt: 1, messages: [{ role: "user", text: "hello from the old version", ts: 1 }] }); tx.oncomplete = res; });
+    db.close();
+  });
+  const before = await versionText(page);
+  let loads = 0;
+  page.on("load", () => { loads += 1; });
+  siteRoot = NEW;
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange"))); // the user comes back to the app
+  const took = await waitVersion(page, newBuild.slice(0, 6), 40000);
+  check(took >= 0, `${label} left open: picked up v${newVer} by itself (${before} → ${await versionText(page)}${took >= 0 ? `, ${took} ms` : ""})`);
+  const loadsAtUpdate = loads;
+  await page.waitForTimeout(15000);
+  check(loads === loadsAtUpdate && loadsAtUpdate <= 2, `${label} left open: no reload loop (${loadsAtUpdate} reload(s) to update, then none)`);
+  await page.waitForSelector("body[data-ready='1']", { timeout: 30000 });
+  await page.evaluate(() => document.querySelector(".tab[data-tab='me']").click()); // DOM clicks: the first-run note may cover the screen
+  const keep = await page.evaluate(() => ({ notes: document.querySelector("#notes")?.textContent || "", tools: !!document.querySelector("#tab-tools") }));
+  check(/I play football/.test(keep.notes) && keep.tools, `${label} left open: About me from the old version is still there and the new Tools tab exists`);
+  await page.evaluate(() => { document.querySelector(".tab[data-tab='chat']").click(); document.getElementById("openHistory").click(); });
+  await page.waitForFunction(() => document.querySelectorAll("#historyList li").length > 0, null, { timeout: 5000 }).catch(() => {});
+  check(/old chat/.test(await page.textContent("#historyList").catch(() => "")), `${label} left open: chats from the old version are still in History`);
+  await page.screenshot({ path: join(OUT, `upgrade-open-${commit}-after.png`), timeout: 20000 }).catch(() => {});
   await ctx.close();
 }
 

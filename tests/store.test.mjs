@@ -57,3 +57,18 @@ test("wipeEverything removes chats, notes and settings", async () => {
   assert.equal((await store.listNotes()).length, 0);
   assert.equal(await store.getSetting("ack"), undefined);
 });
+
+test("notes can be edited; lists (moods, journal) round-trip and are wiped with everything", async () => {
+  await store.deleteAllNotes();
+  const n = await store.addNote("I play guitar");
+  const changed = await store.updateNote(n.id, "  I play   bass ");
+  assert.equal(changed.text, "I play bass");
+  assert.equal((await store.listNotes())[0].text, "I play bass");
+  assert.equal(await store.updateNote(n.id, "   "), null, "an empty edit is refused");
+  assert.equal(await store.updateNote("missing", "x"), null);
+  assert.deepEqual(await store.getList("moods"), []);
+  await store.setList("moods", [{ level: 3, ts: 1 }]);
+  assert.deepEqual(await store.getList("moods"), [{ level: 3, ts: 1 }]);
+  await store.wipeEverything();
+  assert.deepEqual(await store.getList("moods"), []);
+});

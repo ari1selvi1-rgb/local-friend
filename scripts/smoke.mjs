@@ -86,6 +86,18 @@ async function say(page, text, expectBubbles) {
   check((await page.title()) === "Local Friend", "offline reload works");
   await tab(page, "help");
   check((await page.locator("#helpList .res").count()) === 5, "Get help tab works offline (5 numbers)");
+  await tab(page, "tools");
+  await page.click("[data-tool='mood']");
+  await page.click(".face[data-mood='4']");
+  await page.click("#moodSave");
+  await page.waitForFunction(() => document.querySelectorAll("#moodList li .del").length === 1);
+  check(true, "offline with no AI: the mood check-in works");
+  await page.click("#tool-mood .back");
+  await page.click("[data-tool='breathe']");
+  await page.click("#breathGo");
+  await page.waitForTimeout(300);
+  check((await page.getAttribute("#breathCircle", "data-phase")) === "in", "offline with no AI: the breathing exercise runs");
+  await page.click("#breathGo");
   await ctx.setOffline(false);
   await browser.close();
 }
@@ -262,6 +274,173 @@ async function say(page, text, expectBubbles) {
   await accept(page);
   await tab(page, "me");
   check(/Nothing yet/.test(await page.textContent("#notes")), "…and the notes are gone");
+  await browser.close();
+}
+
+// ---------- 2a. 0.2.0: better chat, memory, tools, look ----------
+{
+  const browser = await chromium.launch({ executablePath: CHROME });
+  const { page } = await newContext(browser);
+  await page.goto(`${url}?mock-ai`);
+  await ready(page);
+  await accept(page);
+  check(/^v0\.2\.\d+ · [0-9a-f]{6}$/.test((await page.textContent("#ver")).trim()), `header shows v0.2.x (${(await page.textContent("#ver")).trim()})`);
+  check((await page.locator("#starters [data-start]").count()) === 3 && await page.isVisible("#startCalm"), "empty chat shows conversation starters and “Help me calm down”");
+  await page.click("#emptyGet");
+  await page.waitForFunction(() => /Test mode/.test(document.querySelector("#status").textContent), null, { timeout: 15000 });
+
+  // typing indicator, then streaming
+  await page.evaluate(() => window.__friendTest.configureLlm({ tokenDelay: 250 }));
+  await page.click("#starters [data-start='start.1']");
+  await page.waitForSelector(".bubble.ai .typing", { timeout: 3000 });
+  check(true, "a typing indicator shows before the first word");
+  await page.waitForSelector(".bubble.ai.streaming", { timeout: 5000 });
+  check(true, "the answer streams in (cursor while writing)");
+  await shot(page, "14-typing.png");
+  await page.waitForFunction(() => !document.querySelector("#stop:not(.hidden)"), null, { timeout: 30000 });
+  check((await page.locator(".bubble.user").first().innerText()).includes("rough day"), "a starter is sent as your message");
+
+  // stop button keeps what was written
+  await page.fill("#input", "Tell me something long");
+  await page.click("#send");
+  await page.waitForSelector(".bubble.ai.streaming", { timeout: 5000 });
+  await page.waitForTimeout(600);
+  await page.click("#stop");
+  await page.waitForFunction(() => !document.querySelector("#stop:not(.hidden)"), null, { timeout: 5000 });
+  const stopped = await page.locator(".bubble.ai").last().innerText();
+  check(/\(stopped\)/.test(stopped) && stopped.length > 12, `Stop ends the answer and keeps what was written (${stopped.replace(/\s+/g, " ").slice(0, 40)}…)`);
+  await page.evaluate(() => window.__friendTest.configureLlm({ tokenDelay: 15 }));
+
+  // a copied answer is written again once
+  await say(page, "I always mess everything up", 1);
+  const before = await page.locator(".bubble.ai").last().innerText();
+  await page.evaluate(() => { window.__requests = []; window.__friendTest.configureLlm({ repeatNext: 1 }); });
+  await say(page, "and now what", 1);
+  const reqs = await page.evaluate(() => window.__requests);
+  const after = await page.locator(".bubble.ai").last().innerText();
+  check(reqs.length === 2 && /NOTE: your first try repeated/.test(reqs[1].messages[0].content) && reqs[1].temperature > reqs[0].temperature, "a reply identical to an earlier one is thrown away and asked again once (freer settings)");
+  check(after.trim() !== before.trim(), "…and the user sees a different reply, not the copy");
+  check(reqs[0].repetition_penalty > 1, `repetition penalty is sent to the model (${reqs[0].repetition_penalty})`);
+  const p = await lastPrompt(page);
+  const ai = p.filter((m) => m.role === "assistant");
+  check(ai.length >= 3 && ai.slice(0, -1).every((m) => m.content.length <= 140) && ai.at(-1).content.length > 60, "older answers are cut to one sentence in what the AI sees; the latest is whole");
+
+  // memory: suggestion needs your OK
+  await say(page, "my dog is called Max and he is the best", 1);
+  check(await page.isVisible(".suggest"), "a fact you mention (“my dog is called Max”) is offered for About me");
+  check(!/ABOUT THE USER/.test((await lastPrompt(page))[0].content), "…but it is not given to the AI before you say yes");
+  await shot(page, "15-suggest.png");
+  await page.click(".suggest [data-act='save']");
+  await page.waitForFunction(() => /Saved to About me/.test(document.querySelector(".suggest")?.textContent || ""));
+  await say(page, "ok", 1);
+  check(/ABOUT THE USER[\s\S]*My dog is called Max/.test((await lastPrompt(page))[0].content), "after Save, the AI gets it in the short About me block");
+  await say(page, "I play the guitar", 1);
+  await page.click(".suggest:not(.done) [data-act='no']");
+  check((await page.locator(".suggest:not(.done)").count()) === 0, "“No thanks” removes the suggestion");
+  await tab(page, "me");
+  check((await page.locator("#notes li .t").count()) === 1, "About me has exactly the one saved fact");
+  await page.click("#notes .edit");
+  await page.fill("#notes .note-edit input", "My dog is called Max, he is a beagle");
+  await page.click("#notes .note-edit button[type=submit]");
+  await page.waitForFunction(() => /beagle/.test(document.querySelector("#notes").textContent));
+  check(true, "an About me line can be edited");
+  await page.uncheck("#suggestToggle");
+  await tab(page, "chat");
+  await say(page, "I love swimming", 1);
+  check((await page.locator(".suggest:not(.done)").count()) === 0, "with suggestions switched off nothing is offered");
+
+  // the chat you were in comes back after closing the app
+  const nUser = await page.locator(".bubble.user").count();
+  await page.reload(); await ready(page);
+  check((await page.locator(".bubble.user").count()) === nUser, `reopening the app shows the chat you were in (${nUser} messages)`);
+
+  // tools
+  await tab(page, "tools");
+  check((await page.locator(".tool-btn").count()) === 4, "Tools: mood, breathing, 5-4-3-2-1, journal");
+  check(await page.locator("#toolsHome a[href='tel:147']").count() === 1, "Tools has a one-tap “Call 147”");
+  await shot(page, "16-tools.png");
+  await page.click("[data-tool='mood']");
+  await page.click("#moodSave");
+  check(/Pick a face/.test(await page.textContent("#moodMsg")), "mood: saving without a face asks for one");
+  await page.click(".face[data-mood='2']");
+  await page.click("#moodTags [data-tag='stressed']");
+  await page.fill("#moodNote", "exam tomorrow");
+  await page.click("#moodSave");
+  await page.waitForFunction(() => document.querySelectorAll("#moodList li .del").length === 1);
+  check(await page.isVisible("#moodLow"), "a low mood offers to talk, breathe or get help");
+  check((await page.locator("#moodStrip .d.today span").innerText()) === "😕", "the 14-day strip shows today's face");
+  await shot(page, "17-mood.png");
+  await page.click(".face[data-mood='3']");
+  await page.fill("#moodNote", "je veux mourir");
+  await page.click("#moodSave");
+  await page.waitForSelector("#moodCrisis .crisis a[href='tel:147']");
+  check(true, "crisis words in a mood note show the crisis card with 147");
+  await page.click(".face[data-mood='2']"); await page.click("#moodTags [data-tag='tired']"); await page.click("#moodSave");
+  await tab(page, "chat");
+  await say(page, "hey", 1);
+  check(/TODAY'S MOOD CHECK-IN: they said they feel low \(2\/5\): tired/.test((await lastPrompt(page))[0].content), "the AI briefly sees today's latest check-in");
+
+  await tab(page, "tools");
+  await page.click("#tool-mood .back");
+  await page.click("[data-tool='breathe']");
+  await page.click("[data-breath='478']");
+  await page.click("#breathGo");
+  await page.waitForTimeout(300);
+  const b1 = { label: await page.textContent("#breathLabel"), count: await page.textContent("#breathCount"), phase: await page.getAttribute("#breathCircle", "data-phase") };
+  check(b1.label === "Breathe in" && b1.count === "4" && b1.phase === "in", `4-7-8 starts with “Breathe in” for 4 (${JSON.stringify(b1)})`);
+  await page.waitForTimeout(4200);
+  const b2 = { label: await page.textContent("#breathLabel"), count: await page.textContent("#breathCount"), phase: await page.getAttribute("#breathCircle", "data-phase") };
+  check(b2.label === "Hold" && Number(b2.count) >= 6 && b2.phase === "hold-full", `…then “Hold” for 7 with the circle full (${JSON.stringify(b2)})`);
+  await shot(page, "18-breathing.png");
+  await page.click("#breathGo");
+  check((await page.getAttribute("#breathCircle", "data-phase")) === "idle", "Stop resets the exercise");
+
+  await page.click("#tool-breathe .back");
+  await page.click("[data-tool='ground']");
+  for (const n of [5, 4, 3, 2, 1]) {
+    check((await page.textContent("#groundNum")) === String(n), `grounding step ${n}`);
+    await page.click("#groundNext");
+  }
+  check(await page.isVisible("#groundDone"), "5-4-3-2-1 ends with a short “well done”");
+  await page.click("#groundRestart");
+  await page.click("#groundDots .dot >> nth=0");
+  check((await page.locator("#groundDots .dot.on").count()) === 1, "tapping a dot marks it");
+  await shot(page, "19-grounding.png");
+
+  await page.click("#tool-ground .back");
+  await page.click("[data-tool='journal']");
+  const q1 = await page.textContent("#journalPrompt");
+  await page.click("#journalAnother");
+  check(q1.length > 10 && (await page.textContent("#journalPrompt")) !== q1, "journal: a question, and “Another question” changes it");
+  await page.fill("#journalText", "Today was long but the walk home was nice.");
+  await page.click("#journalSave");
+  await page.waitForFunction(() => document.querySelectorAll("#journalList li .del").length === 1);
+  check(true, "a journal entry is saved on the phone");
+  await page.fill("#journalText", "I want to kill myself");
+  await page.click("#journalSave");
+  await page.waitForSelector("#journalCrisis .crisis a[href='tel:147']");
+  check(true, "crisis words in the journal show the crisis card");
+  await shot(page, "20-journal.png");
+  await page.fill("#journalText", "Can we talk about my week?");
+  await page.click("#journalTalk");
+  check((await page.inputValue("#input")) === "Can we talk about my week?" && await page.isVisible("#tab-chat"), "“Talk about it with Friend” puts the text in the chat box (not sent)");
+  check(!JSON.stringify(await lastPrompt(page)).includes("walk home"), "the journal is never given to the AI");
+  await page.fill("#input", "");
+
+  // light / dark
+  await tab(page, "settings");
+  await page.selectOption("#themeSelect", "dark");
+  check((await page.getAttribute("html", "data-theme")) === "dark", "Appearance → Dark switches the look");
+  await page.reload(); await ready(page);
+  check((await page.getAttribute("html", "data-theme")) === "dark", "…and stays dark after reopening");
+  await tab(page, "tools");
+  await shot(page, "21-tools-dark.png");
+  await tab(page, "settings");
+  await page.selectOption("#themeSelect", "auto");
+  check((await page.getAttribute("html", "data-theme")) === null, "Automatic follows the phone again");
+  check(await noSideScroll(page), "five tabs fit, no sideways scrolling");
+  await tab(page, "help");
+  check(/findahelpline\.com/.test(await page.textContent("#helpIntl")), "Get help also covers outside Switzerland");
   await browser.close();
 }
 
